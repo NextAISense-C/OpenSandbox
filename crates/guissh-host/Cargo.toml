@@ -19,3 +19,6 @@ tracing-subscriber.workspace = true
 quinn.workspace = true
 dirs.workspace = true
 
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+

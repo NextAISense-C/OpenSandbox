@@ -40,6 +40,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\guissh.exe, target\release\guisshd.exe, target\release\guissh-relay.exe dist\
+          Copy-Item scripts\windows-setup.ps1 dist\
 
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
