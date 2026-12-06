@@ -1,0 +1,15 @@
+[package]
+name = "guissh-relay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+guissh-proto = { path = "../guissh-proto" }
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rand.workspace = true
+ed25519-dalek.workspace = true
+

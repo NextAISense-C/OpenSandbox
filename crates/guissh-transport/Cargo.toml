@@ -1,0 +1,17 @@
+[package]
+name = "guissh-transport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+guissh-proto = { path = "../guissh-proto" }
+anyhow.workspace = true
+tokio.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+tracing.workspace = true
+rand.workspace = true
+bincode.workspace = true
+ed25519-dalek.workspace = true
+

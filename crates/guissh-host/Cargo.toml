@@ -1,0 +1,21 @@
+[package]
+name = "guissh-host"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "guisshd"
+path = "src/main.rs"
+
+[dependencies]
+guissh-proto = { path = "../guissh-proto" }
+guissh-transport = { path = "../guissh-transport" }
+guissh-capture = { path = "../guissh-capture" }
+anyhow.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+quinn.workspace = true
+dirs.workspace = true
+
