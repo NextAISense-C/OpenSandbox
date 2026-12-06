@@ -1,14 +1,14 @@
-name: Build & Test (Windows)
+name: Test (Windows)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ develop, main ]
   pull_request:
-    branches: [ main ]
+    branches: [ develop, main ]
   workflow_dispatch:
 
 jobs:
-  build-windows:
+  test-windows:
     runs-on: windows-latest
 
     steps:
@@ -31,19 +31,3 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
-
-      - name: Build release binaries
-        run: cargo build --release --workspace
-
-      - name: Package Windows artifacts
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\guissh.exe, target\release\guisshd.exe, target\release\guissh-relay.exe dist\
-          Copy-Item scripts\windows-setup.ps1 dist\
-
-      - name: Upload Windows binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: guissh-windows-x86_64
-          path: dist/
