@@ -199,6 +199,7 @@ async fn handle_client(
         &mut recv,
         kp,
         &authorized_keys,
+        None,
         allow_any_key,
         session_state,
         displays.clone(),

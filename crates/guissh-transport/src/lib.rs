@@ -73,6 +73,7 @@ pub async fn host_authenticate(
     recv: &mut quinn::RecvStream,
     host_kp: &IdentityKeypair,
     authorized_keys: &[[u8; 32]],
+    expected_pin: Option<&str>,
     allow_any_key: bool,
     session_state: String,
     displays: Vec<DisplayInfo>,
@@ -124,7 +125,11 @@ pub async fn host_authenticate(
         anyhow::bail!("client signature verification failed");
     }
 
-    let key_allowed = allow_any_key || authorized_keys.contains(&resp.client_pub_key);
+    let pin_allowed = match (expected_pin, resp.pin.as_deref()) {
+        (Some(exp), Some(got)) if !exp.is_empty() => exp == got.trim(),
+        _ => false,
+    };
+    let key_allowed = allow_any_key || authorized_keys.contains(&resp.client_pub_key) || pin_allowed;
     if !key_allowed {
         let client_id =
             PeerId::from_verifying_key(&ed25519_dalek::VerifyingKey::from_bytes(&resp.client_pub_key)?);
@@ -176,6 +181,7 @@ pub async fn client_authenticate(
     expected_host_peer_id: Option<&PeerId>,
     preferred_codec: VideoCodec,
     target_fps: u32,
+    pin: Option<String>,
 ) -> Result<(AuthChallenge, AuthResult)> {
     // Send 4-byte protocol version hello so QUIC materializes the bi-stream on the host
     use tokio::io::AsyncWriteExt;
@@ -210,6 +216,7 @@ pub async fn client_authenticate(
             signature,
             preferred_codec,
             target_fps,
+            pin,
         }),
     )
     .await?;
@@ -323,6 +330,7 @@ mod tests {
                 &mut recv,
                 &host_kp,
                 &authorized,
+                None,
                 false,
                 "login-screen".into(),
                 vec![DisplayInfo {
@@ -349,6 +357,7 @@ mod tests {
             None,
             VideoCodec::DirtyTilesZstd,
             60,
+            None,
         )
         .await
         .unwrap();

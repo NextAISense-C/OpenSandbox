@@ -41,6 +41,8 @@ pub struct AuthResponse {
     pub signature: Vec<u8>,
     pub preferred_codec: VideoCodec,
     pub target_fps: u32,
+    /// Optional 6-digit Access PIN shown on the host's Home screen
+    pub pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

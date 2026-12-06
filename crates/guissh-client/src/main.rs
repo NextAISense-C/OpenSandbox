@@ -1,14 +1,16 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use eframe::egui;
-use guissh_capture::DirtyTileDecoder;
+use guissh_capture::{
+    DirtyTileDecoder, DirtyTileEncoder, PlatformCapturer, PlatformInputInjector,
+};
 use guissh_proto::{
-    default_config_dir, read_framed, write_framed, ControlMessage, IdentityKeypair, InputEvent,
-    MouseButton, PeerId, RelayMessage, VideoCodec, VideoPacket,
+    default_config_dir, load_authorized_keys, read_framed, write_framed, ControlMessage,
+    IdentityKeypair, InputEvent, MouseButton, PeerId, RelayMessage, VideoCodec, VideoPacket,
 };
 use guissh_transport::{
-    client_authenticate, connect_relay_signaling, discover_local_addrs, make_client_endpoint,
-    recv_relay_msg, send_relay_msg,
+    client_authenticate, connect_relay_signaling, discover_local_addrs, host_authenticate,
+    make_client_endpoint, make_server_endpoint, recv_relay_msg, send_relay_msg,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -21,16 +23,16 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 #[derive(Parser, Debug)]
-#[command(name = "guissh", about = "GUI-SSH Remote Desktop Client")]
+#[command(name = "guissh", about = "GUI-SSH Remote Desktop (All-in-One Host & Viewer)")]
 struct Args {
-    /// Optional direct host address (e.g. 192.168.1.50 or 192.168.1.50:21118)
+    /// Optional direct host address or PeerId
     target: Option<String>,
 
-    /// Remote host PeerId when connecting via relay (accessible from anywhere)
+    /// Remote host PeerId when connecting via relay
     #[arg(long)]
     peer: Option<String>,
 
-    /// Relay server address (e.g. relay.yourdomain.com:21116)
+    /// Relay server address (e.g. 152.59.184.23:21116)
     #[arg(long)]
     relay: Option<String>,
 
@@ -38,7 +40,7 @@ struct Args {
     #[arg(long, default_value = "60")]
     fps: u32,
 
-    /// Print this client's PeerId and ssh-ed25519 public key
+    /// Print PeerId and ssh-ed25519 public key
     #[arg(long)]
     print_id: bool,
 }
@@ -56,6 +58,7 @@ struct SavedHost {
     direct_addr: String,
     peer_id: String,
     relay_addr: String,
+    pin: String,
     fps: u32,
 }
 
@@ -87,8 +90,20 @@ impl Default for SharedState {
     }
 }
 
+struct HostStatus {
+    listening: bool,
+    relay_online: bool,
+    status_text: String,
+    active_pin: String,
+}
+
+fn generate_pin() -> String {
+    let n: u32 = rand::Rng::gen_range(&mut rand::thread_rng(), 100_000..999_999);
+    n.to_string()
+}
+
 fn saved_hosts_path(cfg_dir: &PathBuf) -> PathBuf {
-    cfg_dir.join("saved_hosts.bin")
+    cfg_dir.join("saved_hosts_v2.bin")
 }
 
 fn load_saved_hosts(cfg_dir: &PathBuf) -> Vec<SavedHost> {
@@ -113,16 +128,23 @@ fn parse_direct_addr(raw: &str) -> Result<SocketAddr> {
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
         return Ok(addr);
     }
-    // Auto-append default port 21118 if user only typed an IP like "192.168.1.50"
     let with_port = format!("{trimmed}:21118");
     with_port
         .parse::<SocketAddr>()
-        .with_context(|| format!("Invalid IP/address '{trimmed}'. Use e.g. 192.168.1.50 or 192.168.1.50:21118"))
+        .with_context(|| format!("Invalid address '{trimmed}'"))
+}
+
+fn looks_like_ip_or_addr(raw: &str) -> bool {
+    let t = raw.trim();
+    t.parse::<SocketAddr>().is_ok()
+        || t.parse::<std::net::IpAddr>().is_ok()
+        || t.contains('.')
+        || t.contains(':')
 }
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter("guissh=info,guissh_transport=info,info")
+        .with_env_filter("guissh=info,guissh_transport=info,guissh_capture=info,info")
         .init();
 
     let args = Args::parse();
@@ -130,53 +152,84 @@ fn main() -> Result<()> {
     let kp = Arc::new(IdentityKeypair::load_or_generate(&cfg_dir, "client_ed25519")?);
 
     if args.print_id {
-        println!("Client PeerId : {}", kp.peer_id);
-        println!("Public Key    : {}", kp.to_openssh_pub("guissh-client"));
+        println!("Device PeerId : {}", kp.peer_id);
+        println!("Public Key    : {}", kp.to_openssh_pub("guissh"));
         return Ok(());
     }
 
     let shared = Arc::new(Mutex::new(SharedState::default()));
     let saved_hosts = load_saved_hosts(&cfg_dir);
 
+    let initial_pin = generate_pin();
+    let host_status = Arc::new(Mutex::new(HostStatus {
+        listening: false,
+        relay_online: false,
+        status_text: "Starting local host...".into(),
+        active_pin: initial_pin.clone(),
+    }));
+
+    let local_ips = discover_local_addrs(21118);
+    let local_ip_display = local_ips
+        .first()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "0.0.0.0:21118".into());
+
+    let default_relay = args
+        .relay
+        .clone()
+        .or_else(|| {
+            saved_hosts
+                .first()
+                .map(|h| h.relay_addr.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    // Start embedded Host listener immediately so this PC can receive connections right from the Home screen
+    let host_kp = kp.clone();
+    let host_cfg = cfg_dir.clone();
+    let host_st = host_status.clone();
+    let relay_for_host = default_relay.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("host tokio runtime");
+        rt.block_on(async move {
+            run_embedded_host(host_kp, host_cfg, host_st, relay_for_host).await;
+        });
+    });
+
+    let initial_target = args.target.clone().or(args.peer.clone()).unwrap_or_default();
+
     let mut app = ViewerApp {
         cfg_dir,
         kp,
         shared,
+        host_status,
+        local_ip_display,
         input_tx: None,
         stop_tx: None,
         texture: None,
         cad_orbit_mode: false,
         last_mouse_pos: None,
-        // Launcher form state (default to Anywhere / Relay mode for remote access)
-        mode: if args.target.is_some() {
-            ConnectMode::DirectIp
-        } else {
-            ConnectMode::RelayPeer
-        },
-        label_input: "My Workstation".into(),
-        direct_input: args.target.clone().unwrap_or_else(|| "127.0.0.1:21118".into()),
-        peer_input: args.peer.clone().unwrap_or_default(),
-        relay_input: args
-            .relay
-            .clone()
-            .or_else(|| saved_hosts.first().map(|h| h.relay_addr.clone()).filter(|s| !s.is_empty()))
-            .unwrap_or_default(),
+        label_input: "Workstation".into(),
+        target_input: initial_target.clone(),
+        pin_input: String::new(),
+        relay_input: default_relay,
         fps_input: args.fps,
         saved_hosts,
         online_peers: Arc::new(Mutex::new(HashSet::new())),
         last_status_poll: None,
-        copied_feedback: false,
+        copied_id: false,
+        copied_key: false,
     };
 
-    // If user passed CLI target or --peer, auto-connect immediately
-    if args.target.is_some() || (args.peer.is_some() && args.relay.is_some()) {
+    if !initial_target.is_empty() {
         app.start_connection();
     }
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([720.0, 520.0])
+            .with_inner_size([1120.0, 740.0])
+            .with_min_inner_size([760.0, 540.0])
             .with_title("GUI-SSH Remote Desktop"),
         ..Default::default()
     };
@@ -191,66 +244,254 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+async fn run_embedded_host(
+    kp: Arc<IdentityKeypair>,
+    cfg_dir: PathBuf,
+    host_status: Arc<Mutex<HostStatus>>,
+    relay_addr: String,
+) {
+    let bind_addr: SocketAddr = "0.0.0.0:21118".parse().unwrap();
+    let endpoint = match make_server_endpoint(bind_addr) {
+        Ok(ep) => {
+            if let Ok(mut hs) = host_status.lock() {
+                hs.listening = true;
+                hs.status_text = "Ready (Listening on port 21118)".into();
+            }
+            ep
+        }
+        Err(e) => {
+            if let Ok(mut hs) = host_status.lock() {
+                hs.listening = false;
+                hs.status_text = format!("Port 21118 busy ({e})");
+            }
+            return;
+        }
+    };
+
+    if !relay_addr.trim().is_empty() {
+        let kp_r = kp.clone();
+        let hs_r = host_status.clone();
+        let r_addr = relay_addr.trim().to_string();
+        tokio::spawn(async move {
+            loop {
+                if let Ok(mut stream) = connect_relay_signaling(&r_addr).await {
+                    let sig = kp_r.sign(kp_r.peer_id.0.as_bytes());
+                    let locals = discover_local_addrs(21118);
+                    if send_relay_msg(
+                        &mut stream,
+                        &RelayMessage::RegisterHost {
+                            peer_id: kp_r.peer_id.clone(),
+                            pub_key: kp_r.verifying.to_bytes(),
+                            local_addrs: locals,
+                            signature: sig,
+                        },
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        if let Ok(mut hs) = hs_r.lock() {
+                            hs.relay_online = true;
+                        }
+                        while let Ok(msg) = recv_relay_msg(&mut stream).await {
+                            if let RelayMessage::PunchInfo {
+                                public_addr,
+                                local_addrs,
+                                ..
+                            } = msg
+                            {
+                                if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+                                    for a in std::iter::once(public_addr).chain(local_addrs) {
+                                        let _ = sock.send_to(b"GUISSH_PUNCH", a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut hs) = hs_r.lock() {
+                    hs.relay_online = false;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    while let Some(incoming) = endpoint.accept().await {
+        let kp = kp.clone();
+        let cfg_dir = cfg_dir.clone();
+        let host_status = host_status.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = incoming.await {
+                if let Err(e) = handle_embedded_host_client(conn, &kp, &cfg_dir, &host_status).await
+                {
+                    warn!("embedded host session ended: {e:#}");
+                }
+            }
+        });
+    }
+}
+
+async fn handle_embedded_host_client(
+    conn: quinn::Connection,
+    kp: &IdentityKeypair,
+    cfg_dir: &PathBuf,
+    host_status: &Arc<Mutex<HostStatus>>,
+) -> Result<()> {
+    let (mut send, mut recv) = conn.accept_bi().await?;
+    let capturer = PlatformCapturer::connect().context("initialize screen capturer")?;
+    let displays = capturer.displays();
+    let session_state = capturer.session_state();
+
+    let mut auth_paths = vec![cfg_dir.join("authorized_keys")];
+    if let Some(home) = dirs::home_dir() {
+        auth_paths.push(home.join(".ssh/authorized_keys"));
+        auth_paths.push(home.join(".guissh/authorized_keys"));
+    }
+    let authorized_keys = load_authorized_keys(&auth_paths);
+    let current_pin = host_status
+        .lock()
+        .map(|s| s.active_pin.clone())
+        .unwrap_or_default();
+
+    let auth_resp = host_authenticate(
+        &mut send,
+        &mut recv,
+        kp,
+        &authorized_keys,
+        Some(&current_pin),
+        false,
+        session_state,
+        displays.clone(),
+        VideoCodec::DirtyTilesZstd,
+    )
+    .await?;
+
+    let target_fps = auth_resp.target_fps.clamp(10, 120);
+    let disp = displays.first().cloned().context("no displays")?;
+    let injector = Arc::new(tokio::sync::Mutex::new(PlatformInputInjector::new(
+        disp.width as i32,
+        disp.height as i32,
+    )));
+    let force_kf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let send = Arc::new(tokio::sync::Mutex::new(send));
+
+    let inj_c = injector.clone();
+    let kf_c = force_kf.clone();
+    let send_p = send.clone();
+    let input_task = tokio::spawn(async move {
+        while let Ok(msg) = read_framed::<_, ControlMessage>(&mut recv).await {
+            match msg {
+                ControlMessage::Input(ev) => {
+                    if matches!(ev, InputEvent::RequestKeyframe) {
+                        kf_c.store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        inj_c.lock().await.handle_input(&ev);
+                    }
+                }
+                ControlMessage::Ping(ts) => {
+                    let mut s = send_p.lock().await;
+                    let _ = write_framed(&mut *s, &ControlMessage::Pong(ts)).await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoPacket>(4);
+    let interval = Duration::from_micros(1_000_000 / target_fps as u64);
+
+    std::thread::spawn(move || {
+        #[allow(unused_mut)]
+        let mut cap = capturer;
+        let mut enc = DirtyTileEncoder::new();
+        let start = Instant::now();
+        loop {
+            let tick = Instant::now();
+            if kf_c_load(&force_kf) {
+                enc.force_keyframe();
+            }
+            if let Ok((bgra, w, h)) = cap.capture_bgra() {
+                if let Ok(Some(pkt)) = enc.encode(&bgra, w, h, start.elapsed().as_micros() as u64) {
+                    if frame_tx.blocking_send(pkt).is_err() {
+                        break;
+                    }
+                }
+            }
+            let elapsed = tick.elapsed();
+            if elapsed < interval {
+                std::thread::sleep(interval - elapsed);
+            }
+        }
+    });
+
+    while let Some(pkt) = frame_rx.recv().await {
+        let mut s = send.lock().await;
+        if write_framed(&mut *s, &ControlMessage::Video(pkt)).await.is_err() {
+            break;
+        }
+    }
+
+    input_task.abort();
+    Ok(())
+}
+
+fn kf_c_load(flag: &std::sync::atomic::AtomicBool) -> bool {
+    flag.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 async fn resolve_target_addr(
-    mode: &ConnectMode,
-    direct_raw: &str,
-    peer_raw: &str,
+    target_raw: &str,
     relay_raw: &str,
     kp: &IdentityKeypair,
 ) -> Result<(SocketAddr, Option<PeerId>)> {
-    match mode {
-        ConnectMode::DirectIp => {
-            let addr = parse_direct_addr(direct_raw)?;
-            Ok((addr, None))
-        }
-        ConnectMode::RelayPeer => {
-            let target_peer = PeerId::normalize(peer_raw);
-            let relay = relay_raw.trim();
-            if relay.is_empty() {
-                anyhow::bail!("Please enter a Relay Server address (e.g. relay.example.com:21116)");
-            }
-            let mut stream = connect_relay_signaling(relay).await?;
-            let local_addrs = discover_local_addrs(0);
+    if looks_like_ip_or_addr(target_raw) {
+        let addr = parse_direct_addr(target_raw)?;
+        return Ok((addr, None));
+    }
 
-            send_relay_msg(
-                &mut stream,
-                &RelayMessage::ConnectRequest {
-                    target_peer_id: target_peer.clone(),
-                    client_peer_id: kp.peer_id.clone(),
-                    client_local_addrs: local_addrs,
-                },
-            )
-            .await?;
+    let target_peer = PeerId::normalize(target_raw);
+    let relay = relay_raw.trim();
+    if relay.is_empty() {
+        anyhow::bail!("Enter a Relay Server (e.g. 152.59.184.23:21116) to connect by Peer ID, or enter the target PC's IP address directly.");
+    }
+    let mut stream = connect_relay_signaling(relay).await?;
+    let local_addrs = discover_local_addrs(0);
 
-            match recv_relay_msg(&mut stream).await? {
-                RelayMessage::PunchInfo {
-                    public_addr,
-                    local_addrs,
-                    ..
-                } => {
-                    let chosen = local_addrs.into_iter().next().unwrap_or(public_addr);
-                    Ok((chosen, Some(target_peer)))
-                }
-                RelayMessage::ConnectError(e) => anyhow::bail!("Relay error: {e}"),
-                other => anyhow::bail!("Unexpected relay message: {other:?}"),
-            }
+    send_relay_msg(
+        &mut stream,
+        &RelayMessage::ConnectRequest {
+            target_peer_id: target_peer.clone(),
+            client_peer_id: kp.peer_id.clone(),
+            client_local_addrs: local_addrs,
+        },
+    )
+    .await?;
+
+    match recv_relay_msg(&mut stream).await? {
+        RelayMessage::PunchInfo {
+            public_addr,
+            local_addrs,
+            ..
+        } => {
+            let chosen = local_addrs.into_iter().next().unwrap_or(public_addr);
+            Ok((chosen, Some(target_peer)))
         }
+        RelayMessage::ConnectError(e) => anyhow::bail!("Relay: {e}"),
+        other => anyhow::bail!("Unexpected relay message: {other:?}"),
     }
 }
 
 async fn run_network_loop(
-    mode: ConnectMode,
-    direct_raw: String,
-    peer_raw: String,
+    target_raw: String,
     relay_raw: String,
+    pin_raw: String,
     kp: Arc<IdentityKeypair>,
     target_fps: u32,
     shared: Arc<Mutex<SharedState>>,
     mut input_rx: mpsc::UnboundedReceiver<InputEvent>,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
-    let (target, expected_peer) =
-        resolve_target_addr(&mode, &direct_raw, &peer_raw, &relay_raw, &kp).await?;
+    let (target, expected_peer) = resolve_target_addr(&target_raw, &relay_raw, &kp).await?;
 
     info!("connecting QUIC to {}", target);
     if let Ok(mut s) = shared.lock() {
@@ -261,6 +502,12 @@ async fn run_network_loop(
     let conn = endpoint.connect(target, "guissh.local")?.await?;
     let (mut send, mut recv) = conn.open_bi().await?;
 
+    let pin_opt = if pin_raw.trim().is_empty() {
+        None
+    } else {
+        Some(pin_raw.trim().to_string())
+    };
+
     let (challenge, _auth_res) = client_authenticate(
         &mut send,
         &mut recv,
@@ -268,13 +515,10 @@ async fn run_network_loop(
         expected_peer.as_ref(),
         VideoCodec::DirtyTilesZstd,
         target_fps,
+        pin_opt,
     )
     .await?;
 
-    info!(
-        "authenticated to host {} (state: {})",
-        challenge.host_peer_id, challenge.session_state
-    );
     if let Ok(mut s) = shared.lock() {
         s.connected = true;
         s.connecting = false;
@@ -299,43 +543,33 @@ async fn run_network_loop(
 
     loop {
         tokio::select! {
-            _ = &mut stop_rx => {
-                break;
-            }
+            _ = &mut stop_rx => break,
             res = read_framed::<_, ControlMessage>(&mut recv) => {
                 let msg = res?;
-                match msg {
-                    ControlMessage::Video(pkt) => {
-                        if matches!(pkt, VideoPacket::KeyFrame { .. } | VideoPacket::DeltaTiles { .. }) {
-                            if decoder.apply(&pkt).unwrap_or(false) {
-                                frame_count += 1;
-                                let elapsed = fps_timer.elapsed();
-                                let fps = if elapsed >= Duration::from_secs(1) {
-                                    let f = frame_count as f32 / elapsed.as_secs_f32();
-                                    frame_count = 0;
-                                    fps_timer = Instant::now();
-                                    Some(f)
-                                } else {
-                                    None
-                                };
-                                if let Ok(mut sf) = shared.lock() {
-                                    sf.rgba = decoder.rgba.clone();
-                                    sf.width = decoder.width;
-                                    sf.height = decoder.height;
-                                    sf.dirty = true;
-                                    if let Some(v) = fps {
-                                        sf.fps_rx = v;
-                                    }
+                if let ControlMessage::Video(pkt) = msg {
+                    if matches!(pkt, VideoPacket::KeyFrame { .. } | VideoPacket::DeltaTiles { .. }) {
+                        if decoder.apply(&pkt).unwrap_or(false) {
+                            frame_count += 1;
+                            let elapsed = fps_timer.elapsed();
+                            let fps = if elapsed >= Duration::from_secs(1) {
+                                let f = frame_count as f32 / elapsed.as_secs_f32();
+                                frame_count = 0;
+                                fps_timer = Instant::now();
+                                Some(f)
+                            } else {
+                                None
+                            };
+                            if let Ok(mut sf) = shared.lock() {
+                                sf.rgba = decoder.rgba.clone();
+                                sf.width = decoder.width;
+                                sf.height = decoder.height;
+                                sf.dirty = true;
+                                if let Some(v) = fps {
+                                    sf.fps_rx = v;
                                 }
                             }
                         }
                     }
-                    ControlMessage::SessionChanged { state } => {
-                        if let Ok(mut sf) = shared.lock() {
-                            sf.status = format!("Connected ({state})");
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -350,23 +584,24 @@ struct ViewerApp {
     cfg_dir: PathBuf,
     kp: Arc<IdentityKeypair>,
     shared: Arc<Mutex<SharedState>>,
+    host_status: Arc<Mutex<HostStatus>>,
+    local_ip_display: String,
     input_tx: Option<mpsc::UnboundedSender<InputEvent>>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     texture: Option<egui::TextureHandle>,
     cad_orbit_mode: bool,
     last_mouse_pos: Option<egui::Pos2>,
 
-    // Launcher fields
-    mode: ConnectMode,
     label_input: String,
-    direct_input: String,
-    peer_input: String,
+    target_input: String,
+    pin_input: String,
     relay_input: String,
     fps_input: u32,
     saved_hosts: Vec<SavedHost>,
     online_peers: Arc<Mutex<HashSet<String>>>,
     last_status_poll: Option<Instant>,
-    copied_feedback: bool,
+    copied_id: bool,
+    copied_key: bool,
 }
 
 impl ViewerApp {
@@ -386,10 +621,9 @@ impl ViewerApp {
             s.status = "Connecting...".into();
         }
 
-        let mode = self.mode.clone();
-        let direct = self.direct_input.clone();
-        let peer = self.peer_input.clone();
+        let target = self.target_input.clone();
         let relay = self.relay_input.clone();
+        let pin = self.pin_input.clone();
         let kp = self.kp.clone();
         let fps = self.fps_input;
         let shared = self.shared.clone();
@@ -397,12 +631,10 @@ impl ViewerApp {
         std::thread::spawn(move || {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async move {
-                if let Err(e) = run_network_loop(
-                    mode, direct, peer, relay, kp, fps, shared.clone(), input_rx, stop_rx,
-                )
-                .await
+                if let Err(e) =
+                    run_network_loop(target, relay, pin, kp, fps, shared.clone(), input_rx, stop_rx)
+                        .await
                 {
-                    warn!("connection error: {e:#}");
                     if let Ok(mut s) = shared.lock() {
                         s.connecting = false;
                         s.connected = false;
@@ -477,16 +709,30 @@ impl ViewerApp {
     }
 
     fn save_current_host(&mut self) {
+        let is_ip = looks_like_ip_or_addr(&self.target_input);
         let host = SavedHost {
             label: if self.label_input.trim().is_empty() {
-                "Saved PC".into()
+                self.target_input.trim().to_string()
             } else {
                 self.label_input.trim().to_string()
             },
-            mode: self.mode.clone(),
-            direct_addr: self.direct_input.trim().to_string(),
-            peer_id: self.peer_input.trim().to_string(),
+            mode: if is_ip {
+                ConnectMode::DirectIp
+            } else {
+                ConnectMode::RelayPeer
+            },
+            direct_addr: if is_ip {
+                self.target_input.trim().to_string()
+            } else {
+                String::new()
+            },
+            peer_id: if !is_ip {
+                self.target_input.trim().to_string()
+            } else {
+                String::new()
+            },
             relay_addr: self.relay_input.trim().to_string(),
+            pin: self.pin_input.trim().to_string(),
             fps: self.fps_input,
         };
         self.saved_hosts.push(host);
@@ -494,78 +740,108 @@ impl ViewerApp {
     }
 
     fn render_launcher(&mut self, ctx: &egui::Context, status: &str, connecting: bool, error_msg: Option<&str>) {
+        let (host_listening, relay_online, host_status_text, active_pin) = {
+            let hs = self.host_status.lock().unwrap();
+            (hs.listening, hs.relay_online, hs.status_text.clone(), hs.active_pin.clone())
+        };
+
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(16.0);
+            ui.add_space(12.0);
             ui.vertical_centered(|ui| {
-                ui.heading(egui::RichText::new("GUI-SSH Remote Desktop").size(28.0).strong());
+                ui.heading(egui::RichText::new("GUI-SSH Remote Desktop").size(26.0).strong());
                 ui.label(
-                    egui::RichText::new("Fast, encrypted full-system access for Windows & Linux (Pre-login & CAD ready)")
+                    egui::RichText::new("Share this PC or connect to another Windows/Linux PC in one click")
                         .weak(),
                 );
             });
-            ui.add_space(20.0);
-
-            egui::Frame::group(ui.style())
-                .inner_margin(16.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("Your Device Key:");
-                        ui.label(format!("ID {}", self.kp.peer_id));
-                        if ui.button("Copy SSH Public Key").clicked() {
-                            ctx.copy_text(self.kp.to_openssh_pub("guissh-client"));
-                            self.copied_feedback = true;
-                        }
-                        if self.copied_feedback {
-                            ui.label(egui::RichText::new("Copied!").color(egui::Color32::LIGHT_GREEN));
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("Share this key once with the target PC (guisshd --authorize \"...\") to log in without passwords.")
-                            .small()
-                            .weak(),
-                    );
-                });
-
             ui.add_space(16.0);
 
             ui.columns(2, |cols| {
-                // Left column: Connect Form
+                // LEFT: THIS COMPUTER (ALL DETAILS ON HOME PAGE)
                 egui::Frame::group(cols[0].style())
                     .inner_margin(16.0)
                     .show(&mut cols[0], |ui| {
-                        ui.heading("Connect to a Computer");
+                        ui.heading("This Computer (Allow Access)");
                         ui.add_space(8.0);
 
+                        let dot_color = if host_listening {
+                            egui::Color32::LIGHT_GREEN
+                        } else {
+                            egui::Color32::YELLOW
+                        };
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.mode, ConnectMode::DirectIp, "Direct IP / LAN");
-                            ui.selectable_value(&mut self.mode, ConnectMode::RelayPeer, "Anywhere (Host ID + Relay)");
+                            ui.label(egui::RichText::new("●").color(dot_color));
+                            ui.label(&host_status_text);
+                            if relay_online {
+                                ui.label(egui::RichText::new("(Relay Online)").color(egui::Color32::LIGHT_GREEN));
+                            }
                         });
+                        ui.add_space(12.0);
+
+                        ui.label(egui::RichText::new("Your ID (give this to connect):").weak());
+                        ui.horizontal(|ui| {
+                            ui.heading(egui::RichText::new(&self.kp.peer_id.0).size(22.0).strong());
+                            if ui.button("Copy ID").clicked() {
+                                ctx.copy_text(self.kp.peer_id.0.clone());
+                                self.copied_id = true;
+                            }
+                            if self.copied_id {
+                                ui.label(egui::RichText::new("Copied!").color(egui::Color32::LIGHT_GREEN));
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(egui::RichText::new("Access PIN (one-click login):").weak());
+                        ui.horizontal(|ui| {
+                            ui.heading(egui::RichText::new(&active_pin).size(22.0).strong());
+                            if ui.button("New PIN").clicked() {
+                                if let Ok(mut hs) = self.host_status.lock() {
+                                    hs.active_pin = generate_pin();
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(format!("Local IP: {}", self.local_ip_display));
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy SSH Public Key").clicked() {
+                                ctx.copy_text(self.kp.to_openssh_pub("guissh"));
+                                self.copied_key = true;
+                            }
+                            if self.copied_key {
+                                ui.label(egui::RichText::new("Copied!").color(egui::Color32::LIGHT_GREEN));
+                            }
+                        });
+                    });
+
+                // RIGHT: CONNECT TO REMOTE COMPUTER + SAVED COMPUTERS
+                egui::Frame::group(cols[1].style())
+                    .inner_margin(16.0)
+                    .show(&mut cols[1], |ui| {
+                        ui.heading("Connect to Remote Computer");
                         ui.add_space(10.0);
 
                         egui::Grid::new("connect_grid")
                             .num_columns(2)
-                            .spacing([12.0, 10.0])
+                            .spacing([10.0, 10.0])
                             .show(ui, |ui| {
-                                ui.label("Name (optional):");
-                                ui.text_edit_singleline(&mut self.label_input);
+                                ui.label("Remote ID or IP:");
+                                ui.text_edit_singleline(&mut self.target_input);
                                 ui.end_row();
 
-                                match self.mode {
-                                    ConnectMode::DirectIp => {
-                                        ui.label("Host IP / Port:");
-                                        ui.text_edit_singleline(&mut self.direct_input);
-                                        ui.end_row();
-                                    }
-                                    ConnectMode::RelayPeer => {
-                                        ui.label("Host Peer ID:");
-                                        ui.text_edit_singleline(&mut self.peer_input);
-                                        ui.end_row();
+                                ui.label("Access PIN:");
+                                ui.text_edit_singleline(&mut self.pin_input);
+                                ui.end_row();
 
-                                        ui.label("Relay Server:");
-                                        ui.text_edit_singleline(&mut self.relay_input);
-                                        ui.end_row();
-                                    }
-                                }
+                                ui.label("Relay (if remote):");
+                                ui.text_edit_singleline(&mut self.relay_input);
+                                ui.end_row();
+
+                                ui.label("Name (to save):");
+                                ui.text_edit_singleline(&mut self.label_input);
+                                ui.end_row();
 
                                 ui.label("Frame Rate:");
                                 ui.horizontal(|ui| {
@@ -575,7 +851,7 @@ impl ViewerApp {
                                 ui.end_row();
                             });
 
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             let btn_label = if connecting { "Connecting..." } else { "Connect" };
                             let connect_btn = egui::Button::new(
@@ -583,99 +859,75 @@ impl ViewerApp {
                             )
                             .min_size(egui::vec2(140.0, 38.0));
 
-                            if ui.add_enabled(!connecting, connect_btn).clicked() {
+                            if ui.add_enabled(!connecting && !self.target_input.trim().is_empty(), connect_btn).clicked() {
                                 self.start_connection();
                             }
 
-                            if ui.button("Save Computer").clicked() {
+                            if ui.button("Save Computer").clicked() && !self.target_input.trim().is_empty() {
                                 self.save_current_host();
                             }
                         });
 
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         ui.label(format!("Status: {status}"));
                         if let Some(err) = error_msg {
-                            ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(format!("Error: {err}"))
                                     .color(egui::Color32::from_rgb(255, 110, 110)),
                             );
                         }
-                    });
 
-                // Right column: Saved Computers
-                egui::Frame::group(cols[1].style())
-                    .inner_margin(16.0)
-                    .show(&mut cols[1], |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading("Saved Computers");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Refresh Status").clicked() {
-                                self.last_status_poll = None;
-                                self.poll_saved_statuses();
-                            }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.strong("Saved Computers");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Refresh").clicked() {
+                                    self.last_status_poll = None;
+                                    self.poll_saved_statuses();
+                                }
+                            });
                         });
-                    });
-                    ui.add_space(8.0);
-                    if self.saved_hosts.is_empty() {
-                        ui.label(
-                            egui::RichText::new("No saved computers yet. Fill in the details on the left and click \"Save Computer\" for 1-click login next time.")
-                                .weak(),
-                        );
-                    } else {
-                        let online_snapshot = self.online_peers.lock().unwrap().clone();
-                        let mut connect_idx: Option<usize> = None;
-                        let mut delete_idx: Option<usize> = None;
-                        for (i, h) in self.saved_hosts.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let desc = match h.mode {
-                                    ConnectMode::DirectIp => h.direct_addr.clone(),
-                                    ConnectMode::RelayPeer => format!("{} via {}", h.peer_id, h.relay_addr),
-                                };
-                                ui.vertical(|ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.strong(&h.label);
-                                        if h.mode == ConnectMode::RelayPeer {
-                                            let norm = PeerId::normalize(&h.peer_id).0;
-                                            if online_snapshot.contains(&norm) {
-                                                ui.label(
-                                                    egui::RichText::new("● Online")
-                                                        .small()
-                                                        .color(egui::Color32::LIGHT_GREEN),
-                                                );
-                                            } else {
-                                                ui.label(
-                                                    egui::RichText::new("● Offline")
-                                                        .small()
-                                                        .color(egui::Color32::GRAY),
-                                                );
-                                            }
+
+                        if self.saved_hosts.is_empty() {
+                            ui.label(egui::RichText::new("No saved computers yet.").small().weak());
+                        } else {
+                            let online_snapshot = self.online_peers.lock().unwrap().clone();
+                            let mut connect_idx = None;
+                            let mut delete_idx = None;
+                            for (i, h) in self.saved_hosts.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.strong(&h.label);
+                                    if h.mode == ConnectMode::RelayPeer {
+                                        let norm = PeerId::normalize(&h.peer_id).0;
+                                        if online_snapshot.contains(&norm) {
+                                            ui.label(egui::RichText::new("● Online").small().color(egui::Color32::LIGHT_GREEN));
+                                        } else {
+                                            ui.label(egui::RichText::new("● Offline").small().color(egui::Color32::GRAY));
+                                        }
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("×").clicked() {
+                                            delete_idx = Some(i);
+                                        }
+                                        if ui.button("Connect").clicked() {
+                                            connect_idx = Some(i);
                                         }
                                     });
-                                    ui.label(egui::RichText::new(desc).small().weak());
                                 });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("Remove").clicked() {
-                                        delete_idx = Some(i);
-                                    }
-                                    if ui.button("Connect").clicked() {
-                                        connect_idx = Some(i);
-                                    }
-                                });
-                            });
-                            ui.separator();
-                        }
+                            }
                             if let Some(i) = delete_idx {
                                 self.saved_hosts.remove(i);
                                 save_hosts_to_disk(&self.cfg_dir, &self.saved_hosts);
                             }
                             if let Some(i) = connect_idx {
                                 let h = self.saved_hosts[i].clone();
-                                self.mode = h.mode;
-                                self.label_input = h.label;
-                                self.direct_input = h.direct_addr;
-                                self.peer_input = h.peer_id;
+                                self.target_input = if h.mode == ConnectMode::DirectIp {
+                                    h.direct_addr
+                                } else {
+                                    h.peer_id
+                                };
                                 self.relay_input = h.relay_addr;
+                                self.pin_input = h.pin;
                                 self.fps_input = h.fps;
                                 self.start_connection();
                             }

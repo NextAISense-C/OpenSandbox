@@ -20,6 +20,8 @@ quinn.workspace = true
 eframe = "0.29"
 serde.workspace = true
 bincode.workspace = true
+rand.workspace = true
+dirs.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
