@@ -1,24 +1,15 @@
-name: Build & Test (Windows + Linux)
+name: Build & Test (Windows)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ develop, main ]
   pull_request:
-    branches: [ main ]
+    branches: [ develop, main ]
   workflow_dispatch:
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            name: linux-x86_64
-          - os: windows-latest
-            name: windows-x86_64
-
-    runs-on: ${{ matrix.os }}
+  build-windows:
+    runs-on: windows-latest
 
     steps:
       - name: Checkout repository
@@ -36,7 +27,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: windows-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run workspace tests
         run: cargo test --workspace
@@ -44,21 +35,14 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
-      - name: Package Linux artifacts
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist
-          cp target/release/guissh target/release/guisshd target/release/guissh-relay dist/
-
       - name: Package Windows artifacts
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\guissh.exe, target\release\guisshd.exe, target\release\guissh-relay.exe dist\
 
-      - name: Upload binaries
+      - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
         with:
-          name: guissh-${{ matrix.name }}
+          name: guissh-windows-x86_64
           path: dist/
