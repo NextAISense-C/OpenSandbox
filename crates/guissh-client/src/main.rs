@@ -11,6 +11,7 @@ use guissh_transport::{
     recv_relay_msg, send_relay_msg,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -146,18 +147,24 @@ fn main() -> Result<()> {
         texture: None,
         cad_orbit_mode: false,
         last_mouse_pos: None,
-        // Launcher form state
-        mode: if args.peer.is_some() {
-            ConnectMode::RelayPeer
-        } else {
+        // Launcher form state (default to Anywhere / Relay mode for remote access)
+        mode: if args.target.is_some() {
             ConnectMode::DirectIp
+        } else {
+            ConnectMode::RelayPeer
         },
         label_input: "My Workstation".into(),
         direct_input: args.target.clone().unwrap_or_else(|| "127.0.0.1:21118".into()),
         peer_input: args.peer.clone().unwrap_or_default(),
-        relay_input: args.relay.clone().unwrap_or_else(|| "127.0.0.1:21116".into()),
+        relay_input: args
+            .relay
+            .clone()
+            .or_else(|| saved_hosts.first().map(|h| h.relay_addr.clone()).filter(|s| !s.is_empty()))
+            .unwrap_or_default(),
         fps_input: args.fps,
         saved_hosts,
+        online_peers: Arc::new(Mutex::new(HashSet::new())),
+        last_status_poll: None,
         copied_feedback: false,
     };
 
@@ -357,6 +364,8 @@ struct ViewerApp {
     relay_input: String,
     fps_input: u32,
     saved_hosts: Vec<SavedHost>,
+    online_peers: Arc<Mutex<HashSet<String>>>,
+    last_status_poll: Option<Instant>,
     copied_feedback: bool,
 }
 
@@ -419,6 +428,52 @@ impl ViewerApp {
             s.connecting = false;
             s.status = "Ready".into();
         }
+    }
+
+    fn poll_saved_statuses(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_status_poll {
+            if now.duration_since(last) < Duration::from_secs(8) {
+                return;
+            }
+        }
+        self.last_status_poll = Some(now);
+
+        let mut by_relay: std::collections::HashMap<String, Vec<PeerId>> =
+            std::collections::HashMap::new();
+        for h in &self.saved_hosts {
+            if h.mode == ConnectMode::RelayPeer && !h.relay_addr.trim().is_empty() && !h.peer_id.trim().is_empty() {
+                by_relay
+                    .entry(h.relay_addr.trim().to_string())
+                    .or_default()
+                    .push(PeerId::normalize(&h.peer_id));
+            }
+        }
+        if by_relay.is_empty() {
+            return;
+        }
+
+        let online_peers = self.online_peers.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(async move {
+                let mut found = HashSet::new();
+                for (relay, peer_ids) in by_relay {
+                    if let Ok(mut stream) = connect_relay_signaling(&relay).await {
+                        if send_relay_msg(&mut stream, &RelayMessage::StatusQuery { peer_ids }).await.is_ok() {
+                            if let Ok(RelayMessage::StatusResult { online }) = recv_relay_msg(&mut stream).await {
+                                for p in online {
+                                    found.insert(p.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut guard) = online_peers.lock() {
+                    *guard = found;
+                }
+            });
+        });
     }
 
     fn save_current_host(&mut self) {
@@ -552,37 +607,64 @@ impl ViewerApp {
                 egui::Frame::group(cols[1].style())
                     .inner_margin(16.0)
                     .show(&mut cols[1], |ui| {
+                    ui.horizontal(|ui| {
                         ui.heading("Saved Computers");
-                        ui.add_space(8.0);
-                        if self.saved_hosts.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No saved computers yet. Fill in the details on the left and click \"Save Computer\" for 1-click login next time.")
-                                    .weak(),
-                            );
-                        } else {
-                            let mut connect_idx: Option<usize> = None;
-                            let mut delete_idx: Option<usize> = None;
-                            for (i, h) in self.saved_hosts.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    let desc = match h.mode {
-                                        ConnectMode::DirectIp => h.direct_addr.clone(),
-                                        ConnectMode::RelayPeer => format!("{} via {}", h.peer_id, h.relay_addr),
-                                    };
-                                    ui.vertical(|ui| {
-                                        ui.strong(&h.label);
-                                        ui.label(egui::RichText::new(desc).small().weak());
-                                    });
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.button("Remove").clicked() {
-                                            delete_idx = Some(i);
-                                        }
-                                        if ui.button("Connect").clicked() {
-                                            connect_idx = Some(i);
-                                        }
-                                    });
-                                });
-                                ui.separator();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Refresh Status").clicked() {
+                                self.last_status_poll = None;
+                                self.poll_saved_statuses();
                             }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    if self.saved_hosts.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No saved computers yet. Fill in the details on the left and click \"Save Computer\" for 1-click login next time.")
+                                .weak(),
+                        );
+                    } else {
+                        let online_snapshot = self.online_peers.lock().unwrap().clone();
+                        let mut connect_idx: Option<usize> = None;
+                        let mut delete_idx: Option<usize> = None;
+                        for (i, h) in self.saved_hosts.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let desc = match h.mode {
+                                    ConnectMode::DirectIp => h.direct_addr.clone(),
+                                    ConnectMode::RelayPeer => format!("{} via {}", h.peer_id, h.relay_addr),
+                                };
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.strong(&h.label);
+                                        if h.mode == ConnectMode::RelayPeer {
+                                            let norm = PeerId::normalize(&h.peer_id).0;
+                                            if online_snapshot.contains(&norm) {
+                                                ui.label(
+                                                    egui::RichText::new("● Online")
+                                                        .small()
+                                                        .color(egui::Color32::LIGHT_GREEN),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    egui::RichText::new("● Offline")
+                                                        .small()
+                                                        .color(egui::Color32::GRAY),
+                                                );
+                                            }
+                                        }
+                                    });
+                                    ui.label(egui::RichText::new(desc).small().weak());
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Remove").clicked() {
+                                        delete_idx = Some(i);
+                                    }
+                                    if ui.button("Connect").clicked() {
+                                        connect_idx = Some(i);
+                                    }
+                                });
+                            });
+                            ui.separator();
+                        }
                             if let Some(i) = delete_idx {
                                 self.saved_hosts.remove(i);
                                 save_hosts_to_disk(&self.cfg_dir, &self.saved_hosts);
@@ -641,6 +723,7 @@ impl eframe::App for ViewerApp {
         }
 
         if !connected && !connecting {
+            self.poll_saved_statuses();
             self.render_launcher(ctx, &status, connecting, error_msg.as_deref());
             return;
         }

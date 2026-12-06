@@ -187,6 +187,13 @@ pub enum RelayMessage {
         session_id: u64,
         payload: Vec<u8>,
     },
+    /// Query which host PeerIds are currently online on the relay
+    StatusQuery {
+        peer_ids: Vec<PeerId>,
+    },
+    StatusResult {
+        online: Vec<PeerId>,
+    },
     KeepAlive,
 }
 

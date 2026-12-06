@@ -170,6 +170,14 @@ async fn handle_connection(
                     }
                 }
             }
+            RelayMessage::StatusQuery { peer_ids } => {
+                let hosts = state.hosts.read().await;
+                let online: Vec<PeerId> = peer_ids
+                    .into_iter()
+                    .filter(|id| hosts.contains_key(id))
+                    .collect();
+                let _ = tx.send(RelayMessage::StatusResult { online });
+            }
             RelayMessage::KeepAlive => {}
             _ => {}
         }
