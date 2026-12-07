@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use guissh_proto::{DisplayInfo, InputEvent, MouseButton};
 use tracing::{info, warn};
 use windows::core::Interface;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -13,9 +13,20 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     DXGI_OUTDUPL_FRAME_INFO,
 };
+use windows::Win32::Security::{
+    DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
+    TOKEN_ALL_ACCESS,
+};
+use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS,
 };
+use windows::Win32::System::Threading::{
+    CreateProcessAsUserW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
+    ProcessIdToSessionId, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    PROCESS_INFORMATION, STARTUPINFOW,
+};
+use windows::core::{PWSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -26,6 +37,122 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
 };
+
+/// Returns the Windows Session ID of the current process (0 = Session 0 service).
+pub fn current_session_id() -> u32 {
+    unsafe {
+        let mut sid = 0u32;
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut sid);
+        sid
+    }
+}
+
+/// Supervises a `SYSTEM` worker process inside the active physical console session (Winlogon / User A / User B).
+/// Whenever the active console session changes, restarts the worker in the new session.
+pub fn run_session0_supervisor(extra_args: &str) -> Result<()> {
+    let exe = std::env::current_exe().context("get current exe")?;
+    let mut active_child: Option<(u32, HANDLE)> = None;
+
+    loop {
+        let target_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        if target_sid == 0xFFFF_FFFF {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        }
+
+        let need_spawn = match active_child {
+            Some((sid, handle)) => {
+                let signaled = unsafe { WaitForSingleObject(handle, 0).0 == 0 };
+                if sid != target_sid || signaled {
+                    if !signaled {
+                        unsafe {
+                            let _ = TerminateProcess(handle, 0);
+                        }
+                    }
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    active_child = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+
+        if need_spawn {
+            match spawn_in_session(&exe, target_sid, extra_args) {
+                Ok(h) => {
+                    info!("spawned console agent in Windows Session {}", target_sid);
+                    active_child = Some((target_sid, h));
+                }
+                Err(e) => {
+                    warn!("failed to spawn in Session {}: {e:#}", target_sid);
+                }
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(750));
+    }
+}
+
+fn spawn_in_session(exe: &std::path::Path, session_id: u32, extra_args: &str) -> Result<HANDLE> {
+    unsafe {
+        let mut curr_token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut curr_token)
+            .context("OpenProcessToken")?;
+
+        let mut dup_token = HANDLE::default();
+        DuplicateTokenEx(
+            curr_token,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityIdentification,
+            TokenPrimary,
+            &mut dup_token,
+        )
+        .context("DuplicateTokenEx")?;
+        let _ = CloseHandle(curr_token);
+
+        SetTokenInformation(
+            dup_token,
+            TokenSessionId,
+            &session_id as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .context("SetTokenInformation(TokenSessionId)")?;
+
+        let cmd_str = format!("\"{}\" --console-agent {}", exe.display(), extra_args);
+        let mut cmd_utf16: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+
+        let desktop_str = "winsta0\\default\0";
+        let mut desktop_utf16: Vec<u16> = desktop_str.encode_utf16().collect();
+
+        let mut si = STARTUPINFOW::default();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = PWSTR(desktop_utf16.as_mut_ptr());
+
+        let mut pi = PROCESS_INFORMATION::default();
+        let res = CreateProcessAsUserW(
+            dup_token,
+            None,
+            PWSTR(cmd_utf16.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            None,
+            &si,
+            &mut pi,
+        );
+        let _ = CloseHandle(dup_token);
+        res.context("CreateProcessAsUserW")?;
+        let _ = CloseHandle(pi.hThread);
+        Ok(pi.hProcess)
+    }
+}
 
 /// Ensures the current thread is attached to the active input desktop
 /// (`Winlogon` at login/lock screen, `Default` when user is logged in, or UAC prompt).

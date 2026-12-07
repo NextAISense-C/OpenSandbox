@@ -51,6 +51,10 @@ struct Args {
     /// Development only: allow any valid Ed25519 client key without authorized_keys check
     #[arg(long)]
     allow_any_key: bool,
+
+    /// Internal flag: run directly in the active Windows console session
+    #[arg(long, hide = true)]
+    console_agent: bool,
 }
 
 #[tokio::main]
@@ -82,6 +86,20 @@ async fn main() -> Result<()> {
 
     if args.uninstall {
         uninstall_service()?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    if !args.console_agent && guissh_capture::windows::current_session_id() == 0 {
+        info!("running in Windows Session 0; supervising active console session agent");
+        let mut extra = format!("--listen {}", args.listen);
+        if let Some(ref r) = args.relay {
+            extra.push_str(&format!(" --relay {r}"));
+        }
+        if args.allow_any_key {
+            extra.push_str(" --allow-any-key");
+        }
+        guissh_capture::windows::run_session0_supervisor(&extra)?;
         return Ok(());
     }
 
@@ -398,13 +416,29 @@ fn install_service(relay: Option<&str>, listen: SocketAddr) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         let bin_cmd = format!("\"{}\" --listen {}{}", exe.display(), listen, relay_flag);
-        std::process::Command::new("sc")
-            .args(["create", "guisshd", "binPath=", &bin_cmd, "start=", "auto"])
+        let status = std::process::Command::new("schtasks")
+            .args([
+                "/Create",
+                "/TN",
+                "guisshd",
+                "/TR",
+                &bin_cmd,
+                "/SC",
+                "ONSTART",
+                "/RU",
+                "SYSTEM",
+                "/RL",
+                "HIGHEST",
+                "/F",
+            ])
             .status()?;
-        std::process::Command::new("sc")
-            .args(["start", "guisshd"])
-            .status()?;
-        println!("Installed and started Windows LocalSystem service: guisshd");
+        if !status.success() {
+            anyhow::bail!("schtasks /Create failed (run PowerShell as Administrator)");
+        }
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Run", "/TN", "guisshd"])
+            .status();
+        println!("Installed and started boot-time SYSTEM task: guisshd");
         Ok(())
     }
 }
@@ -423,13 +457,13 @@ fn uninstall_service() -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("sc")
-            .args(["stop", "guisshd"])
+        let _ = std::process::Command::new("schtasks")
+            .args(["/End", "/TN", "guisshd"])
             .status();
-        let _ = std::process::Command::new("sc")
-            .args(["delete", "guisshd"])
+        let _ = std::process::Command::new("schtasks")
+            .args(["/Delete", "/TN", "guisshd", "/F"])
             .status();
-        println!("Uninstalled guisshd Windows service.");
+        println!("Uninstalled guisshd Windows boot task.");
     }
     Ok(())
 }

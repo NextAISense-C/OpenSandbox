@@ -102,6 +102,24 @@ fn generate_pin() -> String {
     n.to_string()
 }
 
+fn load_or_create_pin(cfg_dir: &PathBuf) -> String {
+    let p = cfg_dir.join("host_pin.txt");
+    if let Ok(raw) = fs::read_to_string(&p) {
+        let trimmed = raw.trim();
+        if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return trimmed.to_string();
+        }
+    }
+    let pin = generate_pin();
+    let _ = fs::create_dir_all(cfg_dir);
+    let _ = fs::write(&p, &pin);
+    pin
+}
+
+fn save_pin(cfg_dir: &PathBuf, pin: &str) {
+    let _ = fs::create_dir_all(cfg_dir);
+    let _ = fs::write(cfg_dir.join("host_pin.txt"), pin);
+}
 fn saved_hosts_path(cfg_dir: &PathBuf) -> PathBuf {
     cfg_dir.join("saved_hosts_v2.bin")
 }
@@ -160,7 +178,7 @@ fn main() -> Result<()> {
     let shared = Arc::new(Mutex::new(SharedState::default()));
     let saved_hosts = load_saved_hosts(&cfg_dir);
 
-    let initial_pin = generate_pin();
+    let initial_pin = load_or_create_pin(&cfg_dir);
     let host_status = Arc::new(Mutex::new(HostStatus {
         listening: false,
         relay_online: false,
@@ -795,8 +813,10 @@ impl ViewerApp {
                         ui.horizontal(|ui| {
                             ui.heading(egui::RichText::new(&active_pin).size(22.0).strong());
                             if ui.button("New PIN").clicked() {
+                                let new_pin = generate_pin();
+                                save_pin(&self.cfg_dir, &new_pin);
                                 if let Ok(mut hs) = self.host_status.lock() {
-                                    hs.active_pin = generate_pin();
+                                    hs.active_pin = new_pin;
                                 }
                             }
                         });
