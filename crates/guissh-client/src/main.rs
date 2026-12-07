@@ -579,7 +579,10 @@ async fn run_network_loop(
                                 None
                             };
                             if let Ok(mut sf) = shared.lock() {
-                                sf.rgba = decoder.rgba.clone();
+                                if sf.rgba.len() != decoder.rgba.len() {
+                                    sf.rgba.resize(decoder.rgba.len(), 0);
+                                }
+                                sf.rgba.copy_from_slice(&decoder.rgba);
                                 sf.width = decoder.width;
                                 sf.height = decoder.height;
                                 sf.dirty = true;

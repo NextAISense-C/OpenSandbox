@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
@@ -243,9 +243,13 @@ impl WindowsCapturer {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            self.duplication
-                .AcquireNextFrame(16, &mut frame_info, &mut resource)
-                .context("DXGI AcquireNextFrame")?;
+            if let Err(e) = self.duplication.AcquireNextFrame(16, &mut frame_info, &mut resource) {
+                if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    // No desktop change in this 16ms window; return empty without tearing down DXGI
+                    return Ok((Vec::new(), self.width, self.height));
+                }
+                return Err(e).context("DXGI AcquireNextFrame");
+            }
 
             let resource = resource.context("missing DXGI resource")?;
             let tex: ID3D11Texture2D = resource.cast()?;

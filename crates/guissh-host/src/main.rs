@@ -297,6 +297,9 @@ async fn handle_client(
                     continue;
                 }
             };
+            if bgra.is_empty() {
+                continue;
+            }
 
             let ts_us = start.elapsed().as_micros() as u64;
             seq += 1;

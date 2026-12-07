@@ -28,6 +28,9 @@ impl DirtyTileEncoder {
     }
 
     pub fn encode(&mut self, bgra: &[u8], width: u32, height: u32, timestamp_us: u64) -> Result<Option<VideoPacket>> {
+        if bgra.is_empty() {
+            return Ok(None);
+        }
         let expected_len = (width as usize) * (height as usize) * 4;
         if bgra.len() != expected_len {
             anyhow::bail!("frame size mismatch: got {}, expected {expected_len}", bgra.len());
