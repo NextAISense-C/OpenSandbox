@@ -35,6 +35,8 @@ pub fn make_server_endpoint(bind_addr: SocketAddr) -> Result<Endpoint> {
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.initial_mtu(1200);
+    transport.min_mtu(1200);
     // High-throughput stream windows for 60fps SolidWorks streaming
     transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
     transport.receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
@@ -58,6 +60,8 @@ pub fn make_client_endpoint(bind_addr: SocketAddr) -> Result<Endpoint> {
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.initial_mtu(1200);
+    transport.min_mtu(1200);
     transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
     transport.receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
     client_config.transport_config(Arc::new(transport));

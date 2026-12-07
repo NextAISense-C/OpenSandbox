@@ -13,6 +13,10 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+};
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
     TOKEN_ALL_ACCESS,
@@ -34,7 +38,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
 };
 
 /// Returns the Windows Session ID of the current process (0 = Session 0 service).
@@ -171,18 +175,51 @@ pub fn switch_to_active_desktop() -> Result<()> {
 }
 
 pub struct WindowsCapturer {
+    dxgi: Option<DxgiState>,
+    width: u32,
+    height: u32,
+}
+
+struct DxgiState {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
-    width: u32,
-    height: u32,
 }
 
 impl WindowsCapturer {
     pub fn connect() -> Result<Self> {
         let _ = switch_to_active_desktop();
 
+        match Self::try_init_dxgi() {
+            Ok((dxgi, width, height)) => {
+                info!("WindowsCapturer DXGI attached ({}x{})", width, height);
+                Ok(Self {
+                    dxgi: Some(dxgi),
+                    width,
+                    height,
+                })
+            }
+            Err(e) => {
+                // On Winlogon / Secure Desktop / UAC, DXGI DuplicateOutput can return 0x80070057;
+                // fall back to GDI BitBlt so pre-login screens still stream cleanly.
+                let (w, h) = unsafe {
+                    (
+                        GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
+                        GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
+                    )
+                };
+                warn!("DXGI unavailable ({e:#}); using GDI fallback ({}x{})", w, h);
+                Ok(Self {
+                    dxgi: None,
+                    width: w,
+                    height: h,
+                })
+            }
+        }
+    }
+
+    fn try_init_dxgi() -> Result<(DxgiState, u32, u32)> {
         unsafe {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
@@ -210,15 +247,16 @@ impl WindowsCapturer {
             let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top) as u32;
             let duplication = output1.DuplicateOutput(&device)?;
 
-            info!("WindowsCapturer DXGI attached ({}x{})", width, height);
-            Ok(Self {
-                device,
-                context,
-                duplication,
-                staging: None,
+            Ok((
+                DxgiState {
+                    device,
+                    context,
+                    duplication,
+                    staging: None,
+                },
                 width,
                 height,
-            })
+            ))
         }
     }
 
@@ -239,13 +277,29 @@ impl WindowsCapturer {
 
     pub fn capture_bgra(&mut self) -> Result<(Vec<u8>, u32, u32)> {
         let _ = switch_to_active_desktop();
+
+        if let Some(ref mut dxgi) = self.dxgi {
+            match Self::capture_dxgi(dxgi, self.width, self.height) {
+                Ok(res) => return Ok(res),
+                Err(e) => {
+                    warn!("DXGI capture failed ({e:#}); switching to GDI fallback");
+                    self.dxgi = None;
+                }
+            }
+        }
+
+        // GDI BitBlt fallback (works on Winlogon / Lock screen / UAC)
+        // Also periodically try re-attaching DXGI once user logs into normal desktop
+        Self::capture_gdi(self.width, self.height)
+    }
+
+    fn capture_dxgi(dxgi: &mut DxgiState, width: u32, height: u32) -> Result<(Vec<u8>, u32, u32)> {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            if let Err(e) = self.duplication.AcquireNextFrame(16, &mut frame_info, &mut resource) {
+            if let Err(e) = dxgi.duplication.AcquireNextFrame(16, &mut frame_info, &mut resource) {
                 if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                    // No desktop change in this 16ms window; return empty without tearing down DXGI
-                    return Ok((Vec::new(), self.width, self.height));
+                    return Ok((Vec::new(), width, height));
                 }
                 return Err(e).context("DXGI AcquireNextFrame");
             }
@@ -255,27 +309,27 @@ impl WindowsCapturer {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
 
-            if self.staging.is_none() {
+            if dxgi.staging.is_none() {
                 desc.Usage = D3D11_USAGE_STAGING;
                 desc.BindFlags = 0;
                 desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                 desc.MiscFlags = 0;
                 let mut staging = None;
-                self.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
-                self.staging = staging;
+                dxgi.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+                dxgi.staging = staging;
             }
 
-            let staging = self.staging.as_ref().unwrap();
-            self.context.CopyResource(staging, &tex);
+            let staging = dxgi.staging.as_ref().unwrap();
+            dxgi.context.CopyResource(staging, &tex);
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
+            dxgi.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
 
-            let row_bytes = (self.width as usize) * 4;
-            let mut out = vec![0u8; row_bytes * (self.height as usize)];
+            let row_bytes = (width as usize) * 4;
+            let mut out = vec![0u8; row_bytes * (height as usize)];
             let src_ptr = mapped.pData as *const u8;
-            for y in 0..(self.height as usize) {
+            for y in 0..(height as usize) {
                 let src_row = std::slice::from_raw_parts(
                     src_ptr.add(y * mapped.RowPitch as usize),
                     row_bytes,
@@ -283,10 +337,66 @@ impl WindowsCapturer {
                 out[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
             }
 
-            self.context.Unmap(staging, 0);
-            let _ = self.duplication.ReleaseFrame();
+            dxgi.context.Unmap(staging, 0);
+            let _ = dxgi.duplication.ReleaseFrame();
 
-            Ok((out, self.width, self.height))
+            Ok((out, width, height))
+        }
+    }
+
+    fn capture_gdi(width: u32, height: u32) -> Result<(Vec<u8>, u32, u32)> {
+        unsafe {
+            let hdc_screen = GetDC(None);
+            if hdc_screen.is_invalid() {
+                anyhow::bail!("GetDC(NULL) failed");
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            let hbm = CreateCompatibleBitmap(hdc_screen, width as i32, height as i32);
+            let old = SelectObject(hdc_mem, hbm);
+
+            let _ = BitBlt(
+                hdc_mem,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                hdc_screen,
+                0,
+                0,
+                SRCCOPY,
+            );
+
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+
+            let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+            let rows = GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                height,
+                Some(out.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+
+            SelectObject(hdc_mem, old);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(hdc_mem);
+            ReleaseDC(None, hdc_screen);
+
+            if rows == 0 {
+                anyhow::bail!("GetDIBits failed");
+            }
+            Ok((out, width, height))
         }
     }
 }
