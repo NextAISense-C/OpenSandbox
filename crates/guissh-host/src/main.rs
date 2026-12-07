@@ -195,9 +195,10 @@ async fn handle_client(
 ) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await.context("accept control stream")?;
 
-    let capturer = PlatformCapturer::connect().context("initialize screen capturer")?;
-    let displays = capturer.displays();
-    let session_state = capturer.session_state();
+    let capturer_probe = PlatformCapturer::connect().context("initialize screen capturer")?;
+    let displays = capturer_probe.displays();
+    let session_state = capturer_probe.session_state();
+    drop(capturer_probe);
 
     let mut auth_paths = vec![cfg_dir.join("authorized_keys")];
     if let Some(home) = dirs::home_dir() {
@@ -274,7 +275,13 @@ async fn handle_client(
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoPacket>(4);
 
     let capture_thread = std::thread::spawn(move || {
-        let mut cap = capturer;
+        let mut cap = match PlatformCapturer::connect() {
+            Ok(c) => c,
+            Err(e) => {
+                error!("capture thread init failed: {e}");
+                return;
+            }
+        };
         let mut tile_enc = DirtyTileEncoder::new();
         let mut h264_enc: Option<H264PipeEncoder> = None;
         let start = Instant::now();

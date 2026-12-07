@@ -129,12 +129,9 @@ fn spawn_in_session(exe: &std::path::Path, session_id: u32, extra_args: &str) ->
         let cmd_str = format!("\"{}\" --console-agent {}", exe.display(), extra_args);
         let mut cmd_utf16: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
 
-        let desktop_str = "winsta0\\default\0";
-        let mut desktop_utf16: Vec<u16> = desktop_str.encode_utf16().collect();
-
         let mut si = STARTUPINFOW::default();
         si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        si.lpDesktop = PWSTR(desktop_utf16.as_mut_ptr());
+        si.lpDesktop = PWSTR::null();
 
         let mut pi = PROCESS_INFORMATION::default();
         let res = CreateProcessAsUserW(
@@ -164,7 +161,7 @@ pub fn switch_to_active_desktop() -> Result<()> {
         let hdesk = OpenInputDesktop(
             Default::default(),
             false,
-            DESKTOP_ACCESS_FLAGS(0x01FF), // GENERIC_ALL
+            DESKTOP_ACCESS_FLAGS(0x0200_0000), // MAXIMUM_ALLOWED
         )
         .context("OpenInputDesktop failed")?;
         let res = SetThreadDesktop(hdesk);

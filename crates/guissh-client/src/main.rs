@@ -73,6 +73,7 @@ struct SharedState {
     connecting: bool,
     error_msg: Option<String>,
     fps_rx: f32,
+    rtt_ms: Option<u32>,
 }
 
 impl Default for SharedState {
@@ -87,6 +88,7 @@ impl Default for SharedState {
             connecting: false,
             error_msg: None,
             fps_rx: 0.0,
+            rtt_ms: None,
         }
     }
 }
@@ -228,6 +230,7 @@ fn main() -> Result<()> {
         stop_tx: None,
         texture: None,
         cad_orbit_mode: false,
+        fullscreen: false,
         last_mouse_pos: None,
         prev_modifiers: egui::Modifiers::default(),
         label_input: "Workstation".into(),
@@ -358,9 +361,10 @@ async fn handle_embedded_host_client(
     host_status: &Arc<Mutex<HostStatus>>,
 ) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
-    let capturer = PlatformCapturer::connect().context("initialize screen capturer")?;
-    let displays = capturer.displays();
-    let session_state = capturer.session_state();
+    let capturer_probe = PlatformCapturer::connect().context("initialize screen capturer")?;
+    let displays = capturer_probe.displays();
+    let session_state = capturer_probe.session_state();
+    drop(capturer_probe);
 
     let mut auth_paths = vec![cfg_dir.join("authorized_keys")];
     if let Some(home) = dirs::home_dir() {
@@ -435,8 +439,9 @@ async fn handle_embedded_host_client(
     let interval = Duration::from_micros(1_000_000 / target_fps as u64);
 
     std::thread::spawn(move || {
-        #[allow(unused_mut)]
-        let mut cap = capturer;
+        let Ok(mut cap) = PlatformCapturer::connect() else {
+            return;
+        };
         let mut enc = DirtyTileEncoder::new();
         let mut h264_enc: Option<H264PipeEncoder> = None;
         let start = Instant::now();
@@ -598,9 +603,26 @@ async fn run_network_loop(
         );
     }
 
+    let send = Arc::new(tokio::sync::Mutex::new(send));
+    let send_in = send.clone();
     let send_task = tokio::spawn(async move {
         while let Some(ev) = input_rx.recv().await {
-            if write_framed(&mut send, &ControlMessage::Input(ev))
+            if write_framed(&mut *send_in.lock().await, &ControlMessage::Input(ev))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let epoch = Instant::now();
+    let send_ping = send.clone();
+    let ping_task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let ts = epoch.elapsed().as_millis() as u64;
+            if write_framed(&mut *send_ping.lock().await, &ControlMessage::Ping(ts))
                 .await
                 .is_err()
             {
@@ -619,7 +641,15 @@ async fn run_network_loop(
             _ = &mut stop_rx => break,
             res = read_framed::<_, ControlMessage>(&mut recv) => {
                 let msg = res?;
-                if let ControlMessage::Video(pkt) = msg {
+                match msg {
+                    ControlMessage::Pong(sent_ts) => {
+                        let now_ts = epoch.elapsed().as_millis() as u64;
+                        let rtt = now_ts.saturating_sub(sent_ts) as u32;
+                        if let Ok(mut sf) = shared.lock() {
+                            sf.rtt_ms = Some(rtt);
+                        }
+                    }
+                    ControlMessage::Video(pkt) => {
                     match pkt {
                         VideoPacket::KeyFrame { .. } | VideoPacket::DeltaTiles { .. } => {
                             if tile_decoder.apply(&pkt).unwrap_or(false) {
@@ -677,11 +707,14 @@ async fn run_network_loop(
                         }
                         _ => {}
                     }
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
+    ping_task.abort();
     send_task.abort();
     conn.close(0u32.into(), b"user disconnected");
     Ok(())
@@ -697,6 +730,7 @@ struct ViewerApp {
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     texture: Option<egui::TextureHandle>,
     cad_orbit_mode: bool,
+    fullscreen: bool,
     last_mouse_pos: Option<egui::Pos2>,
     prev_modifiers: egui::Modifiers,
 
@@ -1050,7 +1084,7 @@ impl ViewerApp {
 
 impl eframe::App for ViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let (status, connected, connecting, error_msg, fps_rx, width, height) = {
+        let (status, connected, connecting, error_msg, fps_rx, rtt_ms, width, height) = {
             let mut sf = self.shared.lock().unwrap();
             if sf.dirty && sf.width > 0 && sf.height > 0 {
                 let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -1075,6 +1109,7 @@ impl eframe::App for ViewerApp {
                 sf.connecting,
                 sf.error_msg.clone(),
                 sf.fps_rx,
+                sf.rtt_ms,
                 sf.width,
                 sf.height,
             )
@@ -1085,34 +1120,104 @@ impl eframe::App for ViewerApp {
         }
 
         if !connected && !connecting {
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+            }
             self.poll_saved_statuses();
             self.render_launcher(ctx, &status, connecting, error_msg.as_deref());
             return;
         }
 
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("← Disconnect").clicked() {
-                    self.disconnect();
-                }
-                ui.separator();
-                ui.strong("GUI-SSH");
-                ui.separator();
-                ui.label(&status);
-                ui.separator();
-                ui.label(format!("{width}x{height} | {fps_rx:.1} FPS"));
-                ui.separator();
-                ui.checkbox(&mut self.cad_orbit_mode, "CAD Relative Orbit");
-                if let Some(tx) = &self.input_tx {
-                    if ui.button("Ctrl+Alt+Del").clicked() {
-                        let _ = tx.send(InputEvent::SendCtrlAltDel);
-                    }
-                    if ui.button("Refresh Keyframe").clicked() {
-                        let _ = tx.send(InputEvent::RequestKeyframe);
-                    }
-                }
-            });
+        // Fullscreen toggle shortcuts: F11 or Ctrl+Q to exit fullscreen
+        let mut toggle_fs = false;
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::F11) {
+                toggle_fs = true;
+            }
+            if self.fullscreen && i.modifiers.ctrl && i.key_pressed(egui::Key::Q) {
+                toggle_fs = true;
+            }
         });
+        if toggle_fs {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if self.fullscreen {
+                egui::CursorGrab::Confined
+            } else {
+                egui::CursorGrab::None
+            }));
+        }
+
+        if !self.fullscreen {
+            egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("← Disconnect").clicked() {
+                        self.disconnect();
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("● Connected").strong().color(egui::Color32::LIGHT_GREEN));
+                    ui.label(format!("({status})"));
+                    ui.separator();
+
+                    let (sig_text, sig_color) = match rtt_ms {
+                        Some(ms) if ms < 40 => (format!("▂▄▆█ Excellent ({ms} ms)"), egui::Color32::LIGHT_GREEN),
+                        Some(ms) if ms < 100 => (format!("▂▄▆ Good ({ms} ms)"), egui::Color32::from_rgb(160, 230, 120)),
+                        Some(ms) => (format!("▂▄ Weak ({ms} ms)"), egui::Color32::YELLOW),
+                        None => ("▂▄▆ Measuring...".to_string(), egui::Color32::GRAY),
+                    };
+                    ui.label(egui::RichText::new(sig_text).color(sig_color));
+                    ui.separator();
+                    ui.label(format!("{width}x{height} | {fps_rx:.1} FPS"));
+                    ui.separator();
+                    ui.checkbox(&mut self.cad_orbit_mode, "CAD Orbit");
+                    if let Some(tx) = &self.input_tx {
+                        if ui.button("⊞ Win").clicked() {
+                            let _ = tx.send(InputEvent::Key {
+                                scancode: 0,
+                                key_name: "MetaLeft".into(),
+                                pressed: true,
+                            });
+                            let _ = tx.send(InputEvent::Key {
+                                scancode: 0,
+                                key_name: "MetaLeft".into(),
+                                pressed: false,
+                            });
+                        }
+                        if ui.button("Ctrl+Alt+Del").clicked() {
+                            let _ = tx.send(InputEvent::SendCtrlAltDel);
+                        }
+                        if ui.button("Refresh").clicked() {
+                            let _ = tx.send(InputEvent::RequestKeyframe);
+                        }
+                    }
+                    if ui.button("⛶ Fullscreen (F11)").clicked() {
+                        self.fullscreen = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Confined));
+                    }
+                });
+            });
+        } else {
+            egui::Area::new(egui::Id::new("fs_pill"))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 6.0])
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("● Connected").small().color(egui::Color32::LIGHT_GREEN));
+                            if let Some(ms) = rtt_ms {
+                                ui.label(egui::RichText::new(format!("{ms} ms | {fps_rx:.0} FPS")).small());
+                            }
+                            if ui.small_button("Exit Fullscreen (Ctrl+Q / F11)").clicked() {
+                                self.fullscreen = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
+                            }
+                        });
+                    });
+                });
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(egui::Color32::BLACK))
