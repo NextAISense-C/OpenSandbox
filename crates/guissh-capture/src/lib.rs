@@ -7,7 +7,7 @@ pub mod linux;
 pub mod windows;
 
 pub use codec::{DirtyTileDecoder, DirtyTileEncoder};
-pub use h264_pipe::{detect_best_h264_encoder, H264PipeEncoder};
+pub use h264_pipe::{detect_best_h264_encoder, has_ffmpeg, H264PipeDecoder, H264PipeEncoder};
 
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxCapturer as PlatformCapturer, LinuxInputInjector as PlatformInputInjector};

@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use eframe::egui;
 use guissh_capture::{
-    DirtyTileDecoder, DirtyTileEncoder, PlatformCapturer, PlatformInputInjector,
+    detect_best_h264_encoder, has_ffmpeg, DirtyTileDecoder, DirtyTileEncoder, H264PipeDecoder,
+    H264PipeEncoder, PlatformCapturer, PlatformInputInjector,
 };
 use guissh_proto::{
     default_config_dir, load_authorized_keys, read_framed, write_framed, ControlMessage,
@@ -372,6 +373,12 @@ async fn handle_embedded_host_client(
         .map(|s| s.active_pin.clone())
         .unwrap_or_default();
 
+    let supported_codec = if detect_best_h264_encoder().is_some() {
+        VideoCodec::H264AnnexB
+    } else {
+        VideoCodec::DirtyTilesZstd
+    };
+
     let auth_resp = host_authenticate(
         &mut send,
         &mut recv,
@@ -381,9 +388,17 @@ async fn handle_embedded_host_client(
         false,
         session_state,
         displays.clone(),
-        VideoCodec::DirtyTilesZstd,
+        supported_codec,
     )
     .await?;
+
+    let active_codec = if auth_resp.preferred_codec == VideoCodec::H264AnnexB
+        && detect_best_h264_encoder().is_some()
+    {
+        VideoCodec::H264AnnexB
+    } else {
+        VideoCodec::DirtyTilesZstd
+    };
 
     let target_fps = auth_resp.target_fps.clamp(10, 120);
     let disp = displays.first().cloned().context("no displays")?;
@@ -423,16 +438,45 @@ async fn handle_embedded_host_client(
         #[allow(unused_mut)]
         let mut cap = capturer;
         let mut enc = DirtyTileEncoder::new();
+        let mut h264_enc: Option<H264PipeEncoder> = None;
         let start = Instant::now();
+        let mut seq: u64 = 0;
         loop {
             let tick = Instant::now();
             if kf_c_load(&force_kf) {
                 enc.force_keyframe();
             }
             if let Ok((bgra, w, h)) = cap.capture_bgra() {
-                if let Ok(Some(pkt)) = enc.encode(&bgra, w, h, start.elapsed().as_micros() as u64) {
-                    if frame_tx.blocking_send(pkt).is_err() {
-                        break;
+                if !bgra.is_empty() {
+                    let ts_us = start.elapsed().as_micros() as u64;
+                    seq += 1;
+                    let pkt_opt = match active_codec {
+                        VideoCodec::H264AnnexB => {
+                            if h264_enc.is_none() {
+                                h264_enc = H264PipeEncoder::spawn(w, h, target_fps).ok();
+                            }
+                            if let Some(ref mut he) = h264_enc {
+                                match he.push_bgra(&bgra) {
+                                    Ok(annex_b) if !annex_b.is_empty() => Some(VideoPacket::H264Frame {
+                                        seq,
+                                        timestamp_us: ts_us,
+                                        width: w,
+                                        height: h,
+                                        is_keyframe: seq == 1,
+                                        annex_b,
+                                    }),
+                                    _ => None,
+                                }
+                            } else {
+                                enc.encode(&bgra, w, h, ts_us).ok().flatten()
+                            }
+                        }
+                        _ => enc.encode(&bgra, w, h, ts_us).ok().flatten(),
+                    };
+                    if let Some(pkt) = pkt_opt {
+                        if frame_tx.blocking_send(pkt).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -527,12 +571,18 @@ async fn run_network_loop(
         Some(pin_raw.trim().to_string())
     };
 
-    let (challenge, _auth_res) = client_authenticate(
+    let preferred_codec = if has_ffmpeg() {
+        VideoCodec::H264AnnexB
+    } else {
+        VideoCodec::DirtyTilesZstd
+    };
+
+    let (challenge, auth_res) = client_authenticate(
         &mut send,
         &mut recv,
         &kp,
         expected_peer.as_ref(),
-        VideoCodec::DirtyTilesZstd,
+        preferred_codec,
         target_fps,
         pin_opt,
     )
@@ -542,7 +592,10 @@ async fn run_network_loop(
         s.connected = true;
         s.connecting = false;
         s.error_msg = None;
-        s.status = format!("Connected ({})", challenge.session_state);
+        s.status = format!(
+            "Connected ({}, {:?})",
+            challenge.session_state, auth_res.active_codec
+        );
     }
 
     let send_task = tokio::spawn(async move {
@@ -556,7 +609,8 @@ async fn run_network_loop(
         }
     });
 
-    let mut decoder = DirtyTileDecoder::new();
+    let mut tile_decoder = DirtyTileDecoder::new();
+    let mut h264_decoder: Option<H264PipeDecoder> = None;
     let mut frame_count = 0u32;
     let mut fps_timer = Instant::now();
 
@@ -566,31 +620,62 @@ async fn run_network_loop(
             res = read_framed::<_, ControlMessage>(&mut recv) => {
                 let msg = res?;
                 if let ControlMessage::Video(pkt) = msg {
-                    if matches!(pkt, VideoPacket::KeyFrame { .. } | VideoPacket::DeltaTiles { .. }) {
-                        if decoder.apply(&pkt).unwrap_or(false) {
-                            frame_count += 1;
-                            let elapsed = fps_timer.elapsed();
-                            let fps = if elapsed >= Duration::from_secs(1) {
-                                let f = frame_count as f32 / elapsed.as_secs_f32();
-                                frame_count = 0;
-                                fps_timer = Instant::now();
-                                Some(f)
-                            } else {
-                                None
-                            };
-                            if let Ok(mut sf) = shared.lock() {
-                                if sf.rgba.len() != decoder.rgba.len() {
-                                    sf.rgba.resize(decoder.rgba.len(), 0);
-                                }
-                                sf.rgba.copy_from_slice(&decoder.rgba);
-                                sf.width = decoder.width;
-                                sf.height = decoder.height;
-                                sf.dirty = true;
-                                if let Some(v) = fps {
-                                    sf.fps_rx = v;
+                    match pkt {
+                        VideoPacket::KeyFrame { .. } | VideoPacket::DeltaTiles { .. } => {
+                            if tile_decoder.apply(&pkt).unwrap_or(false) {
+                                frame_count += 1;
+                                let elapsed = fps_timer.elapsed();
+                                let fps = if elapsed >= Duration::from_secs(1) {
+                                    let f = frame_count as f32 / elapsed.as_secs_f32();
+                                    frame_count = 0;
+                                    fps_timer = Instant::now();
+                                    Some(f)
+                                } else {
+                                    None
+                                };
+                                if let Ok(mut sf) = shared.lock() {
+                                    if sf.rgba.len() != tile_decoder.rgba.len() {
+                                        sf.rgba.resize(tile_decoder.rgba.len(), 0);
+                                    }
+                                    sf.rgba.copy_from_slice(&tile_decoder.rgba);
+                                    sf.width = tile_decoder.width;
+                                    sf.height = tile_decoder.height;
+                                    sf.dirty = true;
+                                    if let Some(v) = fps {
+                                        sf.fps_rx = v;
+                                    }
                                 }
                             }
                         }
+                        VideoPacket::H264Frame { width, height, annex_b, .. } => {
+                            if h264_decoder.as_ref().map(|d| (d.width, d.height)) != Some((width, height)) {
+                                h264_decoder = H264PipeDecoder::spawn(width, height).ok();
+                            }
+                            if let Some(ref mut dec) = h264_decoder {
+                                if let Ok(Some(rgba)) = dec.push_annex_b(&annex_b) {
+                                    frame_count += 1;
+                                    let elapsed = fps_timer.elapsed();
+                                    let fps = if elapsed >= Duration::from_secs(1) {
+                                        let f = frame_count as f32 / elapsed.as_secs_f32();
+                                        frame_count = 0;
+                                        fps_timer = Instant::now();
+                                        Some(f)
+                                    } else {
+                                        None
+                                    };
+                                    if let Ok(mut sf) = shared.lock() {
+                                        sf.rgba = rgba;
+                                        sf.width = width;
+                                        sf.height = height;
+                                        sf.dirty = true;
+                                        if let Some(v) = fps {
+                                            sf.fps_rx = v;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
