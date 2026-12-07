@@ -228,6 +228,7 @@ fn main() -> Result<()> {
         texture: None,
         cad_orbit_mode: false,
         last_mouse_pos: None,
+        prev_modifiers: egui::Modifiers::default(),
         label_input: "Workstation".into(),
         target_input: initial_target.clone(),
         pin_input: String::new(),
@@ -609,6 +610,7 @@ struct ViewerApp {
     texture: Option<egui::TextureHandle>,
     cad_orbit_mode: bool,
     last_mouse_pos: Option<egui::Pos2>,
+    prev_modifiers: egui::Modifiers,
 
     label_input: String,
     target_input: String,
@@ -1035,6 +1037,9 @@ impl eframe::App for ViewerApp {
 
                     let (rect, response) =
                         ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
+                    if response.clicked() || !ctx.wants_keyboard_input() {
+                        response.request_focus();
+                    }
                     let img_rect = egui::Rect::from_center_size(rect.center(), draw_size);
                     ui.painter().image(
                         tex.id(),
@@ -1081,7 +1086,9 @@ impl ViewerApp {
             }
         }
 
+        let mut new_mods = self.prev_modifiers;
         ctx.input(|i| {
+            new_mods = i.modifiers;
             for ev in &i.events {
                 match ev {
                     egui::Event::PointerButton {
@@ -1118,5 +1125,23 @@ impl ViewerApp {
                 }
             }
         });
+
+        // Forward modifier key transitions (Shift, Ctrl, Alt, Super/Win)
+        let mod_checks = [
+            (self.prev_modifiers.shift, new_mods.shift, "ShiftLeft"),
+            (self.prev_modifiers.ctrl, new_mods.ctrl, "ControlLeft"),
+            (self.prev_modifiers.alt, new_mods.alt, "AltLeft"),
+            (self.prev_modifiers.mac_cmd || self.prev_modifiers.command && !new_mods.ctrl, new_mods.mac_cmd || new_mods.command && !new_mods.ctrl, "MetaLeft"),
+        ];
+        for (was, is, name) in mod_checks {
+            if was != is {
+                let _ = tx.send(InputEvent::Key {
+                    scancode: 0,
+                    key_name: name.to_string(),
+                    pressed: is,
+                });
+            }
+        }
+        self.prev_modifiers = new_mods;
     }
 }

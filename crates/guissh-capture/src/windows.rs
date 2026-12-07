@@ -28,11 +28,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PWSTR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
@@ -395,9 +395,25 @@ impl WindowsInputInjector {
                     }
                 }
                 InputEvent::Key {
-                    scancode, pressed, ..
+                    scancode,
+                    key_name,
+                    pressed,
                 } => {
-                    let mut flags = KEYEVENTF_SCANCODE;
+                    let (vk, extended) = map_key_name_to_vk(key_name);
+                    let scan = if *scancode > 0 {
+                        *scancode as u16
+                    } else if vk != 0 {
+                        MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16
+                    } else {
+                        0
+                    };
+                    if vk == 0 && scan == 0 {
+                        return;
+                    }
+                    let mut flags = Default::default();
+                    if extended {
+                        flags |= KEYEVENTF_EXTENDEDKEY;
+                    }
                     if !pressed {
                         flags |= KEYEVENTF_KEYUP;
                     }
@@ -405,8 +421,8 @@ impl WindowsInputInjector {
                         r#type: INPUT_KEYBOARD,
                         Anonymous: INPUT_0 {
                             ki: KEYBDINPUT {
-                                wVk: Default::default(),
-                                wScan: *scancode as u16,
+                                wVk: VIRTUAL_KEY(vk),
+                                wScan: scan,
                                 dwFlags: flags,
                                 time: 0,
                                 dwExtraInfo: 0,
@@ -421,6 +437,61 @@ impl WindowsInputInjector {
                 _ => {}
             }
         }
+    }
+}
+
+/// Maps `egui::Key` debug names (e.g. "A", "Num1", "Enter", "ControlLeft") to Windows Virtual-Key codes.
+fn map_key_name_to_vk(name: &str) -> (u16, bool) {
+    if name.len() == 1 {
+        let ch = name.chars().next().unwrap();
+        if ch.is_ascii_alphabetic() {
+            return (ch.to_ascii_uppercase() as u16, false);
+        }
+    }
+    if let Some(d) = name.strip_prefix("Num") {
+        if d.len() == 1 && d.chars().all(|c| c.is_ascii_digit()) {
+            return (d.chars().next().unwrap() as u16, false);
+        }
+    }
+    if let Some(fnum) = name.strip_prefix('F') {
+        if let Ok(n) = fnum.parse::<u16>() {
+            if (1..=24).contains(&n) {
+                return (0x70 + (n - 1), false);
+            }
+        }
+    }
+    match name {
+        "Backspace" => (0x08, false),
+        "Tab" => (0x09, false),
+        "Enter" | "Return" => (0x0D, false),
+        "ShiftLeft" | "Shift" => (0xA0, false),
+        "ControlLeft" | "Control" => (0xA2, false),
+        "AltLeft" | "Alt" => (0xA4, false),
+        "MetaLeft" | "Super" => (0x5B, true),
+        "Escape" => (0x1B, false),
+        "Space" => (0x20, false),
+        "PageUp" => (0x21, true),
+        "PageDown" => (0x22, true),
+        "End" => (0x23, true),
+        "Home" => (0x24, true),
+        "ArrowLeft" => (0x25, true),
+        "ArrowUp" => (0x26, true),
+        "ArrowRight" => (0x27, true),
+        "ArrowDown" => (0x28, true),
+        "Insert" => (0x2D, true),
+        "Delete" => (0x2E, true),
+        "Semicolon" => (0xBA, false),
+        "Equals" | "Plus" => (0xBB, false),
+        "Comma" => (0xBC, false),
+        "Minus" => (0xBD, false),
+        "Period" => (0xBE, false),
+        "Slash" => (0xBF, false),
+        "Backtick" => (0xC0, false),
+        "OpenBracket" => (0xDB, false),
+        "Backslash" => (0xDC, false),
+        "CloseBracket" => (0xDD, false),
+        "Quote" => (0xDE, false),
+        _ => (0, false),
     }
 }
 
