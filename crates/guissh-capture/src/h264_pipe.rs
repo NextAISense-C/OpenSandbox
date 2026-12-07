@@ -4,20 +4,53 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use tracing::{info, warn};
 
-/// Detects the best available hardware H.264 encoder on this machine via `ffmpeg -encoders`.
+/// Detects the best H.264 encoder that ACTUALLY initializes on this machine's hardware.
+/// (Checking `ffmpeg -encoders` alone is insufficient because `h264_nvenc` is compiled into
+/// Windows ffmpeg builds even when no NVIDIA GPU is present.)
 pub fn detect_best_h264_encoder() -> Option<&'static str> {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    // Prefer GPU hardware encoders so SolidWorks / 3D CAD rendering is never starved of CPU
-    for candidate in ["h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi", "libx264"] {
-        if text.contains(candidate) {
-            return Some(candidate);
+    static CACHED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let out = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+
+        for candidate in ["h264_nvenc", "h264_qsv", "h264_amf", "h264_vaapi", "libx264"] {
+            if !text.contains(candidate) {
+                continue;
+            }
+            // Probe with a tiny 128x128 black frame to verify the GPU/encoder actually works
+            let ok = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=128x128:r=30:d=0.05",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    candidate,
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if ok {
+                info!("probed working H.264 encoder: {}", candidate);
+                return Some(candidate);
+            }
         }
-    }
-    None
+        None
+    })
 }
 
 /// Persistent low-latency H.264 Annex-B pipe encoder for 60 FPS CAD/SolidWorks streaming.
