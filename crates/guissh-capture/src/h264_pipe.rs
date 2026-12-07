@@ -67,7 +67,9 @@ impl H264PipeEncoder {
                     "-bf", "0",
                     "-g", &fps_arg,
                     "-rc", "cbr",
-                    "-b:v", "25M",
+                    "-b:v", "6M",
+                    "-maxrate", "8M",
+                    "-bufsize", "2M",
                     "-pix_fmt", "yuv420p",
                 ]);
             }
@@ -75,7 +77,9 @@ impl H264PipeEncoder {
                 args.extend_from_slice(&[
                     "-bf", "0",
                     "-g", &fps_arg,
-                    "-b:v", "25M",
+                    "-b:v", "6M",
+                    "-maxrate", "8M",
+                    "-bufsize", "2M",
                     "-pix_fmt", "yuv420p",
                 ]);
             }
@@ -85,13 +89,15 @@ impl H264PipeEncoder {
                     "-tune", "zerolatency",
                     "-bf", "0",
                     "-g", &fps_arg,
-                    "-b:v", "20M",
+                    "-b:v", "6M",
+                    "-maxrate", "8M",
+                    "-bufsize", "2M",
                     "-pix_fmt", "yuv420p",
                 ]);
             }
         }
 
-        args.extend_from_slice(&["-f", "h264", "pipe:1"]);
+        args.extend_from_slice(&["-flush_packets", "1", "-f", "h264", "pipe:1"]);
 
         let mut child = Command::new("ffmpeg")
             .args(&args)
@@ -191,6 +197,8 @@ impl H264PipeDecoder {
                 "nobuffer",
                 "-flags",
                 "low_delay",
+                "-avioflags",
+                "direct",
                 "-probesize",
                 "32",
                 "-analyzeduration",
