@@ -36,16 +36,29 @@ Cross-platform, pre-login, low-latency **GUI Remote Desktop over QUIC + SSH Ed25
 
 ## Prerequisites & Building
 
-### Linux
-```bash
-cargo build --release --workspace
-```
-*(Optional for 60 FPS H.264: ensure `ffmpeg` is installed and on `PATH`.)*
+### Linux (Ubuntu / Debian)
+1. **Install system build tools, Rust, and optional `ffmpeg` (for 60 FPS H.264):**
+   ```bash
+   sudo apt update && sudo apt install -y git curl build-essential pkg-config ffmpeg
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+   source "$HOME/.cargo/env"
+   ```
+2. **Clone & build:**
+   ```bash
+   git clone https://github.com/NextAISense-C/OpenSandbox.git
+   cd OpenSandbox
+   cargo build --release --workspace
+   ```
 
 ### Windows
-1. Install **Rust** (`https://rustup.rs`) and **Visual Studio Build Tools** (*Desktop development with C++*).
-2. *(Optional for 60 FPS H.264 / Intel QSV / NVENC)*: Install `ffmpeg.exe` and add it to your Windows `PATH`.
-3. Build:
+1. **Install Rust, Visual Studio C++ Build Tools, and optional `ffmpeg` (for 60 FPS H.264 / Intel QSV / NVENC):**
+   ```powershell
+   winget install Rustlang.Rustup
+   winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+   winget install Gyan.FFmpeg
+   ```
+   *(Restart PowerShell after installing so `cargo`, `cl.exe`, and `ffmpeg.exe` are on `PATH`.)*
+2. **Clone & build:**
    ```powershell
    git clone https://github.com/NextAISense-C/OpenSandbox.git
    cd OpenSandbox
