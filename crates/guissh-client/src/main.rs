@@ -435,54 +435,68 @@ async fn handle_embedded_host_client(
         }
     });
 
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoPacket>(4);
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoPacket>(8);
     let interval = Duration::from_micros(1_000_000 / target_fps as u64);
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = stop_flag.clone();
 
-    std::thread::spawn(move || {
+    let cap_thread = std::thread::spawn(move || {
         let Ok(mut cap) = PlatformCapturer::connect() else {
             return;
         };
         let mut enc = DirtyTileEncoder::new();
         let mut h264_enc: Option<H264PipeEncoder> = None;
         let start = Instant::now();
-        let mut seq: u64 = 0;
-        loop {
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
             let tick = Instant::now();
             if kf_c_load(&force_kf) {
                 enc.force_keyframe();
+                h264_enc = None;
             }
             if let Ok((bgra, w, h)) = cap.capture_bgra() {
                 if !bgra.is_empty() {
                     let ts_us = start.elapsed().as_micros() as u64;
-                    seq += 1;
-                    let pkt_opt = match active_codec {
+                    match active_codec {
                         VideoCodec::H264AnnexB => {
                             if h264_enc.is_none() {
-                                h264_enc = H264PipeEncoder::spawn(w, h, target_fps).ok();
-                            }
-                            if let Some(ref mut he) = h264_enc {
-                                match he.push_bgra(&bgra) {
-                                    Ok(annex_b) if !annex_b.is_empty() => Some(VideoPacket::H264Frame {
-                                        seq,
-                                        timestamp_us: ts_us,
+                                let tx_h = frame_tx.clone();
+                                let seq_h = seq.clone();
+                                let stop_h = stop_c.clone();
+                                h264_enc = H264PipeEncoder::spawn_with_callback(w, h, target_fps, move |annex_b| {
+                                    if stop_h.load(std::sync::atomic::Ordering::Relaxed) || annex_b.is_empty() {
+                                        return;
+                                    }
+                                    let s = seq_h.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    let _ = tx_h.blocking_send(VideoPacket::H264Frame {
+                                        seq: s,
+                                        timestamp_us: start.elapsed().as_micros() as u64,
                                         width: w,
                                         height: h,
-                                        is_keyframe: seq == 1,
+                                        is_keyframe: s == 1,
                                         annex_b,
-                                    }),
-                                    _ => None,
+                                    });
+                                })
+                                .ok();
+                            }
+                            if let Some(ref mut he) = h264_enc {
+                                if he.push_bgra(&bgra).is_err() {
+                                    h264_enc = None;
                                 }
-                            } else {
-                                enc.encode(&bgra, w, h, ts_us).ok().flatten()
+                            } else if let Ok(Some(pkt)) = enc.encode(&bgra, w, h, ts_us) {
+                                if frame_tx.blocking_send(pkt).is_err() {
+                                    break;
+                                }
                             }
                         }
-                        _ => enc.encode(&bgra, w, h, ts_us).ok().flatten(),
-                    };
-                    if let Some(pkt) = pkt_opt {
-                        if frame_tx.blocking_send(pkt).is_err() {
-                            break;
+                        _ => {
+                            if let Ok(Some(pkt)) = enc.encode(&bgra, w, h, ts_us) {
+                                if frame_tx.blocking_send(pkt).is_err() {
+                                    break;
+                                }
+                            }
                         }
-                    }
+                    };
                 }
             }
             let elapsed = tick.elapsed();
@@ -499,7 +513,9 @@ async fn handle_embedded_host_client(
         }
     }
 
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     input_task.abort();
+    let _ = cap_thread.join();
     Ok(())
 }
 
@@ -679,21 +695,24 @@ async fn run_network_loop(
                         }
                         VideoPacket::H264Frame { width, height, annex_b, .. } => {
                             if h264_decoder.as_ref().map(|d| (d.width, d.height)) != Some((width, height)) {
-                                h264_decoder = H264PipeDecoder::spawn(width, height).ok();
-                            }
-                            if let Some(ref mut dec) = h264_decoder {
-                                if let Ok(Some(rgba)) = dec.push_annex_b(&annex_b) {
-                                    frame_count += 1;
-                                    let elapsed = fps_timer.elapsed();
-                                    let fps = if elapsed >= Duration::from_secs(1) {
-                                        let f = frame_count as f32 / elapsed.as_secs_f32();
-                                        frame_count = 0;
-                                        fps_timer = Instant::now();
-                                        Some(f)
-                                    } else {
-                                        None
+                                let shared_cb = shared.clone();
+                                let fc = Arc::new(std::sync::atomic::AtomicU32::new(0));
+                                let ft = Arc::new(Mutex::new(Instant::now()));
+                                h264_decoder = H264PipeDecoder::spawn_with_callback(width, height, move |rgba| {
+                                    let count = fc.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    let fps = {
+                                        let mut t = ft.lock().unwrap();
+                                        let elapsed = t.elapsed();
+                                        if elapsed >= Duration::from_secs(1) {
+                                            let f = count as f32 / elapsed.as_secs_f32();
+                                            fc.store(0, std::sync::atomic::Ordering::Relaxed);
+                                            *t = Instant::now();
+                                            Some(f)
+                                        } else {
+                                            None
+                                        }
                                     };
-                                    if let Ok(mut sf) = shared.lock() {
+                                    if let Ok(mut sf) = shared_cb.lock() {
                                         sf.rgba = rgba;
                                         sf.width = width;
                                         sf.height = height;
@@ -702,6 +721,12 @@ async fn run_network_loop(
                                             sf.fps_rx = v;
                                         }
                                     }
+                                })
+                                .ok();
+                            }
+                            if let Some(ref mut dec) = h264_decoder {
+                                if dec.push_annex_b(&annex_b).is_err() {
+                                    h264_decoder = None;
                                 }
                             }
                         }

@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc;
 use tracing::{info, warn};
 
 /// Detects the best H.264 encoder that ACTUALLY initializes on this machine's hardware.
@@ -20,7 +19,6 @@ pub fn detect_best_h264_encoder() -> Option<&'static str> {
             if !text.contains(candidate) {
                 continue;
             }
-            // Probe with a tiny 128x128 black frame to verify the GPU/encoder actually works
             let ok = Command::new("ffmpeg")
                 .args([
                     "-hide_banner",
@@ -53,21 +51,37 @@ pub fn detect_best_h264_encoder() -> Option<&'static str> {
     })
 }
 
-/// Persistent low-latency H.264 Annex-B pipe encoder for 60 FPS CAD/SolidWorks streaming.
+/// Checks whether `ffmpeg` is available on PATH for H.264 decoding.
+pub fn has_ffmpeg() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// Persistent low-latency H.264 Annex-B pipe encoder with asynchronous stdout delivery
+/// (eliminates `try_recv` race conditions where initial keyframes could be missed).
 pub struct H264PipeEncoder {
     child: Child,
     stdin: ChildStdin,
-    rx: mpsc::Receiver<Vec<u8>>,
     width: u32,
     height: u32,
     encoder_name: &'static str,
 }
 
 impl H264PipeEncoder {
-    pub fn spawn(width: u32, height: u32, fps: u32) -> Result<Self> {
-        let encoder_name = detect_best_h264_encoder()
-            .context("no H.264 encoder found in ffmpeg")?;
-        info!("starting H.264 stream encoder: {} ({}x{} @ {}fps)", encoder_name, width, height, fps);
+    pub fn spawn_with_callback<F>(width: u32, height: u32, fps: u32, mut on_chunk: F) -> Result<Self>
+    where
+        F: FnMut(Vec<u8>) + Send + 'static,
+    {
+        let encoder_name =
+            detect_best_h264_encoder().context("no H.264 encoder found in ffmpeg")?;
+        info!(
+            "starting H.264 stream encoder: {} ({}x{} @ {}fps)",
+            encoder_name, width, height, fps
+        );
 
         let size_arg = format!("{width}x{height}");
         let fps_arg = fps.to_string();
@@ -143,17 +157,12 @@ impl H264PipeEncoder {
         let stdin = child.stdin.take().context("take ffmpeg stdin")?;
         let mut stdout: ChildStdout = child.stdout.take().context("take ffmpeg stdout")?;
 
-        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 256 * 1024];
             loop {
                 match stdout.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(n) => on_chunk(buf[..n].to_vec()),
                     Err(e) => {
                         warn!("h264 encoder stdout read error: {e}");
                         break;
@@ -165,26 +174,20 @@ impl H264PipeEncoder {
         Ok(Self {
             child,
             stdin,
-            rx,
             width,
             height,
             encoder_name,
         })
     }
 
-    pub fn push_bgra(&mut self, bgra: &[u8]) -> Result<Vec<u8>> {
+    pub fn push_bgra(&mut self, bgra: &[u8]) -> Result<()> {
         let expected = (self.width as usize) * (self.height as usize) * 4;
         if bgra.len() != expected {
             anyhow::bail!("unexpected frame size {}", bgra.len());
         }
         self.stdin.write_all(bgra)?;
         self.stdin.flush()?;
-
-        let mut out = Vec::new();
-        while let Ok(chunk) = self.rx.try_recv() {
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
+        Ok(())
     }
 
     pub fn encoder_name(&self) -> &'static str {
@@ -199,27 +202,19 @@ impl Drop for H264PipeEncoder {
     }
 }
 
-/// Checks whether `ffmpeg` is available on PATH for H.264 decoding.
-pub fn has_ffmpeg() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
-}
-
 /// Persistent zero-delay H.264 Annex-B decoder via `ffmpeg` pipe -> RGBA8 frames.
 pub struct H264PipeDecoder {
     child: Child,
     stdin: ChildStdin,
-    rx: mpsc::Receiver<Vec<u8>>,
     pub width: u32,
     pub height: u32,
 }
 
 impl H264PipeDecoder {
-    pub fn spawn(width: u32, height: u32) -> Result<Self> {
+    pub fn spawn_with_callback<F>(width: u32, height: u32, mut on_frame: F) -> Result<Self>
+    where
+        F: FnMut(Vec<u8>) + Send + 'static,
+    {
         info!("starting H.264 stream decoder ({}x{})", width, height);
         let mut child = Command::new("ffmpeg")
             .args([
@@ -256,16 +251,11 @@ impl H264PipeDecoder {
         let mut stdout: ChildStdout = child.stdout.take().context("take ffmpeg decoder stdout")?;
         let frame_bytes = (width as usize) * (height as usize) * 4;
 
-        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut frame = vec![0u8; frame_bytes];
             loop {
                 match stdout.read_exact(&mut frame) {
-                    Ok(()) => {
-                        if tx.send(frame.clone()).is_err() {
-                            break;
-                        }
-                    }
+                    Ok(()) => on_frame(frame.clone()),
                     Err(_) => break,
                 }
             }
@@ -274,21 +264,15 @@ impl H264PipeDecoder {
         Ok(Self {
             child,
             stdin,
-            rx,
             width,
             height,
         })
     }
 
-    /// Feeds H.264 Annex-B NALUs and returns the newest decoded RGBA8 frame (if ready).
-    pub fn push_annex_b(&mut self, annex_b: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn push_annex_b(&mut self, annex_b: &[u8]) -> Result<()> {
         self.stdin.write_all(annex_b)?;
         self.stdin.flush()?;
-        let mut latest = None;
-        while let Ok(frame) = self.rx.try_recv() {
-            latest = Some(frame);
-        }
-        Ok(latest)
+        Ok(())
     }
 }
 
@@ -298,4 +282,3 @@ impl Drop for H264PipeDecoder {
         let _ = self.child.wait();
     }
 }
-

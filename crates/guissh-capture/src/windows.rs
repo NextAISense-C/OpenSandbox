@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityIdentification, SetTokenInformation, TokenPrimary, TokenSessionId,
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
     TOKEN_ALL_ACCESS,
 };
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
@@ -111,7 +111,7 @@ fn spawn_in_session(exe: &std::path::Path, session_id: u32, extra_args: &str) ->
             curr_token,
             TOKEN_ALL_ACCESS,
             None,
-            SecurityIdentification,
+            SecurityImpersonation,
             TokenPrimary,
             &mut dup_token,
         )

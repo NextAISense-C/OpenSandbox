@@ -272,7 +272,9 @@ async fn handle_client(
     let send_video = send.clone();
     let kf_flag = force_keyframe.clone();
 
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoPacket>(4);
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<VideoPacket>(8);
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_c = stop_flag.clone();
 
     let capture_thread = std::thread::spawn(move || {
         let mut cap = match PlatformCapturer::connect() {
@@ -285,12 +287,14 @@ async fn handle_client(
         let mut tile_enc = DirtyTileEncoder::new();
         let mut h264_enc: Option<H264PipeEncoder> = None;
         let start = Instant::now();
-        let mut seq: u64 = 0;
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-        loop {
+        while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
             let tick = Instant::now();
             if kf_flag.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 tile_enc.force_keyframe();
+                // Restart H.264 encoder to emit a fresh SPS/PPS/IDR keyframe
+                h264_enc = None;
             }
 
             let (bgra, w, h) = match cap.capture_bgra() {
@@ -309,47 +313,56 @@ async fn handle_client(
             }
 
             let ts_us = start.elapsed().as_micros() as u64;
-            seq += 1;
 
-            let pkt_opt = match active_codec {
+            match active_codec {
                 VideoCodec::H264AnnexB => {
                     if h264_enc.is_none() {
-                        h264_enc = H264PipeEncoder::spawn(w, h, target_fps).ok();
-                    }
-                    if let Some(ref mut enc) = h264_enc {
-                        match enc.push_bgra(&bgra) {
-                            Ok(annex_b) if !annex_b.is_empty() => Some(VideoPacket::H264Frame {
-                                seq,
-                                timestamp_us: ts_us,
+                        let tx_h264 = frame_tx.clone();
+                        let seq_h264 = seq.clone();
+                        let stop_h264 = stop_c.clone();
+                        let start_h264 = start;
+                        h264_enc = H264PipeEncoder::spawn_with_callback(w, h, target_fps, move |annex_b| {
+                            if stop_h264.load(std::sync::atomic::Ordering::Relaxed) || annex_b.is_empty() {
+                                return;
+                            }
+                            let s = seq_h264.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            let _ = tx_h264.blocking_send(VideoPacket::H264Frame {
+                                seq: s,
+                                timestamp_us: start_h264.elapsed().as_micros() as u64,
                                 width: w,
                                 height: h,
-                                is_keyframe: seq == 1,
+                                is_keyframe: s == 1,
                                 annex_b,
-                            }),
-                            Ok(_) => None,
-                            Err(e) => {
-                                warn!("h264 encode error: {e}");
-                                None
-                            }
+                            });
+                        })
+                        .ok();
+                    }
+                    if let Some(ref mut enc) = h264_enc {
+                        if let Err(e) = enc.push_bgra(&bgra) {
+                            warn!("h264 push error: {e}");
+                            h264_enc = None;
                         }
-                    } else {
-                        tile_enc.encode(&bgra, w, h, ts_us).ok().flatten()
+                    } else if let Ok(Some(pkt)) = tile_enc.encode(&bgra, w, h, ts_us) {
+                        if frame_tx.blocking_send(pkt).is_err() {
+                            break;
+                        }
                     }
                 }
-                _ => tile_enc.encode(&bgra, w, h, ts_us).ok().flatten(),
-            };
-
-            if let Some(pkt) = pkt_opt {
-                if frame_tx.blocking_send(pkt).is_err() {
-                    break;
+                _ => {
+                    if let Ok(Some(pkt)) = tile_enc.encode(&bgra, w, h, ts_us) {
+                        if frame_tx.blocking_send(pkt).is_err() {
+                            break;
+                        }
+                    }
                 }
-            }
+            };
 
             let elapsed = tick.elapsed();
             if elapsed < frame_interval {
                 std::thread::sleep(frame_interval - elapsed);
             }
         }
+        info!("capture thread exited cleanly");
     });
 
     while let Some(pkt) = frame_rx.recv().await {
@@ -360,8 +373,9 @@ async fn handle_client(
         }
     }
 
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     input_task.abort();
-    drop(capture_thread);
+    let _ = capture_thread.join();
     Ok(())
 }
 
@@ -425,6 +439,21 @@ fn install_service(relay: Option<&str>, listen: SocketAddr) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=GUI-SSH",
+                "dir=in",
+                "action=allow",
+                "protocol=UDP",
+                &format!("localport={}", listen.port()),
+                "profile=any",
+            ])
+            .status();
+
         let bin_cmd = format!("\"{}\" --listen {}{}", exe.display(), listen, relay_flag);
         let status = std::process::Command::new("schtasks")
             .args([
@@ -445,10 +474,13 @@ fn install_service(relay: Option<&str>, listen: SocketAddr) -> Result<()> {
         if !status.success() {
             anyhow::bail!("schtasks /Create failed (run PowerShell as Administrator)");
         }
-        let _ = std::process::Command::new("schtasks")
+        let run_status = std::process::Command::new("schtasks")
             .args(["/Run", "/TN", "guisshd"])
-            .status();
-        println!("Installed and started boot-time SYSTEM task: guisshd");
+            .status()?;
+        if !run_status.success() {
+            anyhow::bail!("schtasks /Run failed");
+        }
+        println!("Installed and started boot-time SYSTEM task: guisshd (UDP {} open on all profiles)", listen.port());
         Ok(())
     }
 }
